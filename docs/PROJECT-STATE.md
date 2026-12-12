@@ -163,6 +163,10 @@ Connecting to the headset over Wi-Fi, syncing modules and reading the log:
 - **Stackwild** (`stackwild.gd`, the block game, 2026-11-17): PC-tested only
   (zz_stackwild 60/60). Needs the headset test: frame rate on a medium world,
   how 1 m blocks feel, walking up steps and falling, the reach of the beam.
+- **SOUL-ar System** (`soular.gd`, the space strategy game, step 1 of 4,
+  2026-12-12): PC-tested only (zz_soular 75/75). Needs the headset test:
+  picking stars with the laser on the holo table, grip pan / zoom, where
+  the side windows sit, frame rate at speed 4.
 - **Not started:** more shapes (lathe, extrude),
   an asset library, a safe browser, the game-asset extraction catalogue
   (drafted, never committed).

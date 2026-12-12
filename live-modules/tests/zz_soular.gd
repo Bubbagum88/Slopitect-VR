@@ -1,0 +1,389 @@
+extends SlopitectModule
+# Headless checks for soular.gd (the SOUL-ar System space strategy game).
+# Run: tests/run.sh lib controls vrui save projects audio soular zz_soular
+# Makes galaxies from fixed seeds (same seed, same galaxy; every star
+# reachable; lanes both ways), starts a game in its own world, checks the
+# table and the windows, runs days on (income, shipyards, districts),
+# surveys, builds an outpost and settles a colony, picks stars with the
+# real trigger and the ray, pans and zooms with the grips, watches the
+# rivals spread, saves and opens again, leaves and unloads.
+# PICTURE=1 SHOTS=folder saves pictures.
+var _fails := 0
+var _passes := 0
+var _pic := 0
+var _g
+
+
+func setup() -> String:
+	_go.call_deferred()
+	return ""
+
+
+func _check(what: String, ok: bool, detail = "") -> void:
+	print(("PASS " if ok else "FAIL ") + what + ("" if ok else "  " + str(detail)))
+	if ok: _passes += 1
+	else: _fails += 1
+
+
+func _r(q: Dictionary) -> Dictionary:
+	var r = ctx["server"].run(q)
+	if r.get("wait") is SlopitectPending:
+		var p: SlopitectPending = r["wait"]
+		r = p.result if p.finished else await p.done
+	return r
+
+
+func _run(q: Dictionary) -> Dictionary:
+	return ctx["server"].run(q)
+
+
+func _wait(s: float) -> void:
+	await get_tree().create_timer(s).timeout
+
+
+func _frames(n: int) -> void:
+	for i in n: await get_tree().process_frame
+
+
+func _button(hand: String, button: String, down: bool) -> void:
+	var c := ctx[hand] as XRController3D
+	if down: c.button_pressed.emit(button)
+	else: c.button_released.emit(button)
+
+
+func _press(hand: String, button: String) -> void:
+	_button(hand, button, true)
+	await _frames(1)
+	_button(hand, button, false)
+	await _frames(1)
+
+
+# The right controller 30 cm from `at`, pointing at it from above and behind.
+func _aim_at(at: Vector3) -> void:
+	var from := at + Vector3(0, 0.25, 0.2)
+	(ctx["right"] as Node3D).global_transform = Transform3D(Basis.looking_at(at - from, Vector3.UP), from)
+
+
+func _star_global(s: int) -> Vector3:
+	return _g._map_node().to_global(_g._star_local(s))
+
+
+func _shot(tag: String, from: Vector3, at: Vector3) -> void:
+	if OS.get_environment("PICTURE") == "": return
+	await _wait(0.3)
+	var look = await _r({"cmd": "view_look", "position": [from.x, from.y, from.z], "look_at": [at.x, at.y, at.z], "image": false, "width": 960})
+	_pic += 1
+	var dst := OS.get_environment("SHOTS") + "/%d-%s.jpg" % [_pic, tag]
+	DirAccess.copy_absolute(look.get("saved", ""), dst)
+	print("SHOT ", dst)
+
+
+func _shot_panel(tag: String, id_panel: String) -> void:
+	if OS.get_environment("PICTURE") == "": return
+	var ui: Node = ctx["modules"].module("vrui")
+	var holder: Node3D = ui.find_child("Panel_" + id_panel, true, false) if ui else null
+	if holder == null:
+		return
+	await _wait(0.3)
+	var at := holder.global_position
+	var f := at + holder.global_transform.basis.z * 0.9
+	var look = await _r({"cmd": "view_look", "position": [f.x, f.y, f.z], "look_at": [at.x, at.y, at.z], "image": false, "width": 960})
+	_pic += 1
+	var dst := OS.get_environment("SHOTS") + "/%d-%s.jpg" % [_pic, tag]
+	DirAccess.copy_absolute(look.get("saved", ""), dst)
+	print("SHOT ", dst)
+
+
+func _reachable(stars: Array) -> int:
+	var seen := {0: true}
+	var todo := [0]
+	while not todo.is_empty():
+		var s: int = todo.pop_back()
+		for o in stars[s]["lanes"]:
+			if not seen.has(o):
+				seen[o] = true
+				todo.append(o)
+	return seen.size()
+
+
+func _go() -> void:
+	await _frames(5)
+	_g = ctx["modules"].module("soular")
+	_check("soular loaded", _g != null)
+	if _g == null:
+		_finish()
+		return
+
+	# --- Galaxies -------------------------------------------------------------
+	for size in ["small", "medium", "large"]:
+		for shape in ["spiral", "disc", "ring", "cluster"]:
+			var t0 := Time.get_ticks_usec()
+			var g: Array = _g.make_galaxy(1234, size, shape)
+			var ms := (Time.get_ticks_usec() - t0) / 1000.0
+			var want: int = _g.SIZES[size]["stars"]
+			var both := true
+			for s in g.size():
+				for o in g[s]["lanes"]:
+					if not g[o]["lanes"].has(s): both = false
+			_check("%s %s galaxy: %d stars, all reachable, lanes both ways (%.0f ms)" % [size, shape, want, ms],
+				g.size() == want and _reachable(g) == want and both, [g.size(), _reachable(g), both])
+	var a: Array = _g.make_galaxy(77, "small", "spiral")
+	var b: Array = _g.make_galaxy(77, "small", "spiral")
+	var c: Array = _g.make_galaxy(78, "small", "spiral")
+	_check("same seed, same galaxy", a[5]["name"] == b[5]["name"] and a[5]["pos"] == b[5]["pos"] and a[9]["planets"].size() == b[9]["planets"].size())
+	_check("another seed, another galaxy", a[5]["pos"] != c[5]["pos"])
+
+	# --- Start a game ---------------------------------------------------------
+	var reply := _run({"cmd": "soular_new", "seed": 4242, "size": "small", "shape": "spiral", "climate": "ocean", "color": 1})
+	_check("soular_new makes a game", reply.get("ok", false) and reply.get("stars") == 60 and reply.get("empires") == 4, reply)
+	reply = _run({"cmd": "soular_new", "seed": 5})
+	_check("soular_new without replace keeps the game", not reply.get("ok", true))
+	var homes := {}
+	for e in _g.empires:
+		homes[e["home"]] = true
+	_check("4 empires at 4 different home stars", homes.size() == 4)
+	var you: Dictionary = _g.empires[0]
+	var home: int = you["home"]
+	var cap := -1
+	for p in _g.stars[home]["planets"].size():
+		if _g.stars[home]["planets"][p]["owner"] == 0: cap = p
+	_check("your home world is an ocean world you hold", cap >= 0 and _g.stars[home]["planets"][cap]["climate"] == "ocean" and _g.stars[home]["owner"] == 0)
+	_check("home surveyed, neighbours seen", _g._known(0, home) == 2 and _g.stars[home]["lanes"].all(func(o): return _g._known(0, o) >= 1))
+	_check("a surveyor and a constructor to start", _g._ships_of(0).size() == 2)
+
+	reply = await _r({"cmd": "soular_start"})
+	await _frames(5)
+	_check("soular_start plays in the soular world", reply.get("ok", false) and _g.running and _run({"cmd": "projects_current"}).get("name") == "soular", reply)
+	_check("the bridge, table and galaxy are built", _g._bridge != null and _g._galaxy_node != null and _g._star_mm.multimesh.instance_count == 60)
+	for p in ["soular_top", "soular_out", "soular_sel"]:
+		var got := _run({"cmd": "ui_get", "id_panel": p})
+		_check("window %s shown" % p, got.get("ok", false) and got["panel"]["visible"], got)
+	var cam := ctx["camera"] as Node3D
+	var table_at: Vector3 = _g._bridge.global_position
+	await _shot("bridge", cam.global_position + Vector3(0, 0.3, 0), table_at + Vector3(0, 0.9, 0))
+	await _shot("galaxy", table_at + (cam.global_position - table_at).normalized() * 0.9 + Vector3(0, 1.6, 0), table_at + Vector3(0, 0.95, 0))
+
+	# --- Time and the economy ---------------------------------------------------
+	var alloy0: float = you["res"]["alloy"]
+	var inc: Dictionary = _g.income_of(0)
+	_g.speed = 0
+	_g.advance_days(30)
+	_check("a month pays income", absf(you["res"]["alloy"] - (alloy0 + inc["alloy"])) < 0.01 and _g.day == 30, [alloy0, inc, you["res"]])
+	reply = _run({"cmd": "soular_speed", "speed": 4})
+	var d0: int = _g.day
+	await _wait(1.1)
+	_check("speed 4 runs about 4 days a second", _g.day - d0 >= 3 and _g.day - d0 <= 6, _g.day - d0)
+	_run({"cmd": "soular_speed", "speed": 0})
+	d0 = _g.day
+	await _wait(0.4)
+	_check("pause stops the clock", _g.day == d0)
+	await _press("right", "ax_button")
+	_check("A plays again", _g.speed == 4)
+	await _press("right", "ax_button")
+	_check("A pauses", _g.speed == 0)
+
+	# --- Survey ------------------------------------------------------------------
+	var surveyor: Dictionary = _g._ships_of(0).filter(func(s): return s["kind"] == "surveyor")[0]
+	var target := -1
+	for o in _g.stars[home]["lanes"]:
+		if _g._known(0, o) < 2: target = o
+	var arrived := []
+	var on_arrive := func(ship, star): arrived.append([ship, star])
+	_g.ship_arrived.connect(on_arrive)
+	reply = _run({"cmd": "soular_order", "ship": surveyor["id"], "act": "survey", "star": target})
+	_check("order a survey", reply.get("ok", false), reply)
+	_g.advance_days(40)
+	_check("the surveyor got there and surveyed it", _g._known(0, target) == 2 and arrived.any(func(x): return x[1] == target), [_g._known(0, target), arrived])
+	_g.ship_arrived.disconnect(on_arrive)
+	reply = _run({"cmd": "soular_order", "ship": surveyor["id"], "act": "outpost", "star": target})
+	_check("a surveyor can't build outposts", not reply.get("ok", true))
+
+	# --- Outpost ---------------------------------------------------------------------
+	var builder: Dictionary = _g._ships_of(0).filter(func(s): return s["kind"] == "constructor")[0]
+	# Make sure the target has a planet your people can live on, for the colony below.
+	var tp: Array = _g.stars[target]["planets"]
+	if tp.is_empty():
+		tp.append(_g._planet(_g.stars[target]["name"] + " I", "ocean", 3, 0, 0.0))
+	tp[0]["climate"] = "ocean"
+	var claims := []
+	var on_claim := func(star, e): claims.append([star, e])
+	_g.system_claimed.connect(on_claim)
+	var alloy1: float = you["res"]["alloy"]
+	reply = _run({"cmd": "soular_order", "ship": builder["id"], "act": "outpost", "star": target})
+	_check("order an outpost", reply.get("ok", false), reply)
+	_g.advance_days(50)
+	_check("the outpost claims the system", _g.stars[target]["owner"] == 0 and claims.has([target, 0]), _g.stars[target]["owner"])
+	_check("the outpost cost 40 alloy (plus income)", you["res"]["alloy"] < alloy1 + 30.0, [alloy1, you["res"]["alloy"]])
+	_check("the constructor was used up", _g.ship_by_id(builder["id"]).is_empty())
+	_g.system_claimed.disconnect(on_claim)
+
+	# --- Shipyard and colony ------------------------------------------------------------
+	you["res"]["alloy"] = 500.0
+	you["res"]["food"] = 500.0
+	you["res"]["ore"] = 500.0
+	reply = _run({"cmd": "soular_build", "star": home, "planet": cap, "ship": "colony"})
+	_check("build a colony ship", reply.get("ok", false), reply)
+	reply = _run({"cmd": "soular_build", "star": home, "planet": cap, "ship": "surveyor"})
+	_check("one ship at a time per shipyard", not reply.get("ok", true))
+	_g.advance_days(46)
+	var colony_ships: Array = _g._ships_of(0).filter(func(s): return s["kind"] == "colony")
+	_check("the colony ship launched", colony_ships.size() == 1)
+	var founded := []
+	var on_found := func(star, planet, e): founded.append([star, planet, e])
+	_g.colony_founded.connect(on_found)
+	reply = _run({"cmd": "soular_order", "ship": colony_ships[0]["id"], "act": "settle", "star": target, "planet": 0})
+	_check("order it to settle", reply.get("ok", false), reply)
+	_g.advance_days(60)
+	_check("a colony is founded", tp[0]["owner"] == 0 and founded.has([target, 0, 0]), [tp[0]["owner"], founded])
+	_g.colony_founded.disconnect(on_found)
+	reply = _run({"cmd": "soular_order", "ship": surveyor["id"], "act": "settle", "star": target, "planet": 0})
+	_check("only colony ships settle", not reply.get("ok", true))
+
+	# --- Districts (the hex slots) ---------------------------------------------------------
+	var pl: Dictionary = tp[0]
+	var energy_before: float = _g.planet_yield(target, 0)["energy"]
+	reply = _run({"cmd": "soular_build", "star": target, "planet": 0, "slot": 0, "district": "power"})
+	_check("build a power district", reply.get("ok", false), reply)
+	reply = _run({"cmd": "soular_build", "star": target, "planet": 0, "slot": 1, "district": "farm"})
+	_check("one district at a time per world", not reply.get("ok", true))
+	_g.advance_days(21)
+	_check("the district is built and makes energy", pl["slots"][0] == "power" and _g.planet_yield(target, 0)["energy"] > energy_before, [pl["slots"], _g.planet_yield(target, 0)])
+	_check("an ocean world farms at 150%", absf(_g.planet_yield(home, cap)["food"] - (6.0 + 4.0 * 1.5)) < 0.01, _g.planet_yield(home, cap))
+
+	# --- The planet card ---------------------------------------------------------------------
+	reply = _run({"cmd": "soular_select", "star": target, "planet": 0})
+	await _frames(2)
+	var card := _run({"cmd": "ui_get", "id_panel": "soular_card"})
+	_check("picking a planet opens its card in system view", reply.get("ok", false) and _g.view == "system" and card.get("ok", false) and card["panel"]["visible"], [reply, card.get("ok")])
+	var els: Array = card.get("panel", {}).get("elements", [])
+	var hexes := els.filter(func(e): return String(e.get("id", "")).begins_with("slot_"))
+	_check("the Build tab has a slot button per hex", hexes.size() == pl["slots"].size(), [hexes.size(), pl["slots"].size()])
+	_check("the card has its four tabs", card.get("panel", {}).get("pages", []) == ["Overview", "Build", "Shipyard", "Fleets"], card.get("panel", {}).get("pages"))
+	_run({"cmd": "ui_press", "id_panel": "soular_card", "id_element": "slot_1"})
+	await _frames(2)
+	await _wait(0.6)
+	card = _run({"cmd": "ui_get", "id_panel": "soular_card"})
+	var picks: Array = card["panel"]["elements"].filter(func(e): return String(e.get("id", "")).begins_with("d_"))
+	_check("pressing + offers the five districts", picks.size() == 5, picks.size())
+	_run({"cmd": "ui_press", "id_panel": "soular_card", "id_element": "d_mine"})
+	_check("pressing Mine starts building it", pl.get("building", {}).get("kind", "") == "mine", pl.get("building"))
+	_run({"cmd": "ui_page", "id_panel": "soular_card", "page": "Build"})
+	await _shot_panel("planet-card", "soular_card")
+	_run({"cmd": "ui_show", "id_panel": "soular_card", "visible": false})
+	await _shot("system", table_at + (cam.global_position - table_at).normalized() * 0.8 + Vector3(0, 1.45, 0), table_at + Vector3(0, 0.95, 0))
+
+	# --- Pointing with the trigger --------------------------------------------------------------
+	_run({"cmd": "ui_show", "id_panel": "soular_card", "visible": false})
+	await _press("right", "by_button")
+	_check("B goes back to the galaxy", _g.view == "galaxy", _g.view)
+	_run({"cmd": "soular_select"})
+	var aim_star: int = _g.stars[home]["lanes"][0]
+	_aim_at(_star_global(aim_star))
+	await _frames(3)
+	_check("the ray points at the star", _g.pointed().get("star", -1) == aim_star, _g.pointed())
+	await _press("right", "trigger_click")
+	_check("the trigger picks it", _g.selected.get("star", -1) == aim_star, _g.selected)
+	await _press("right", "trigger_click")
+	_check("picking it again opens its system", _g.view == "system" and _g.view_star == aim_star, [_g.view, _g.view_star])
+	await _press("right", "by_button")
+	_check("B goes back", _g.view == "galaxy")
+	_run({"cmd": "soular_select", "ship": surveyor["id"]})
+	var far := -1
+	for s in _g.stars.size():
+		if _g._known(0, s) == 1 and s != surveyor["at"]: far = s
+	_aim_at(_star_global(far))
+	await _frames(3)
+	await _press("right", "trigger_click")
+	_check("with a ship picked, the trigger sends it", not surveyor["path"].is_empty() and surveyor["path"][-1] == far and surveyor["task"] == "survey", [surveyor["path"], far, surveyor["task"]])
+
+	# --- The grips: pan and zoom -------------------------------------------------------------------
+	var right := ctx["right"] as Node3D
+	var left := ctx["left"] as Node3D
+	right.global_transform = Transform3D(Basis(), table_at + Vector3(0.1, 1.1, 0.4))
+	await _frames(2)
+	_button("right", "grip_click", true)
+	await _frames(2)
+	right.global_position += Vector3(0.2, 0, 0)
+	await _frames(3)
+	_button("right", "grip_click", false)
+	await _frames(2)
+	_check("one grip pans the map", _g._pan.length() > 0.1, _g._pan)
+	left.global_transform = Transform3D(Basis(), table_at + Vector3(-0.15, 1.1, 0.4))
+	right.global_transform = Transform3D(Basis(), table_at + Vector3(0.15, 1.1, 0.4))
+	var z0: float = _g._zoom
+	_button("left", "grip_click", true)
+	_button("right", "grip_click", true)
+	await _frames(2)
+	left.global_position += Vector3(-0.15, 0, 0)
+	right.global_position += Vector3(0.15, 0, 0)
+	await _frames(3)
+	_button("left", "grip_click", false)
+	_button("right", "grip_click", false)
+	await _frames(2)
+	_check("both grips pulled apart zoom in", _g._zoom > z0 * 1.6, [z0, _g._zoom])
+	_check("panning keeps the map on the table", _g._pan.length() <= _g.HOLO_R * _g._zoom + 0.001)
+
+	# --- Rivals ---------------------------------------------------------------------------------------
+	var before := {}
+	for e in range(1, 4):
+		before[e] = _g._owned_stars(e).size()
+	_g.advance_days(720)
+	var grew := 0
+	for e in range(1, 4):
+		if _g._owned_stars(e).size() > before[e]: grew += 1
+	_check("the rivals spread out over two years", grew >= 2, [before, [_g._owned_stars(1).size(), _g._owned_stars(2).size(), _g._owned_stars(3).size()]])
+	var owners_ok := true
+	for s in _g.stars.size():
+		var o: int = _g.stars[s]["owner"]
+		if o >= 0 and not _g.stars[s]["lanes"].any(func(x): return _g.stars[x]["owner"] == o) and s != _g.empires[o]["home"]:
+			owners_ok = false
+	_check("every claimed system touches its owner's territory", owners_ok)
+	var st := _run({"cmd": "soular_status"})
+	_check("soular_status reports the game", st.get("game", false) and st["empire"]["name"] == you["name"] and st["worlds"].size() >= 2, st.keys())
+
+	# --- Save and open again ----------------------------------------------------------------------------
+	reply = _run({"cmd": "soular_save"})
+	_check("soular_save writes the game", reply.get("ok", false) and FileAccess.file_exists(reply.get("file", "")), reply)
+	var day_saved: int = _g.day
+	var owners := []
+	for s in _g.stars: owners.append(s["owner"])
+	var res_saved: float = _g.empires[0]["res"]["energy"]
+	var ships_saved: int = _g.ships.size()
+	var slots_saved: Array = tp[0]["slots"].duplicate()
+	_g.advance_days(10)
+	_check("the saved game opens again", _g._load_game(), "load failed")
+	var owners2 := []
+	for s in _g.stars: owners2.append(s["owner"])
+	_check("same day, owners, resources, ships and slots", _g.day == day_saved and owners == owners2 and absf(_g.empires[0]["res"]["energy"] - res_saved) < 0.01
+		and _g.ships.size() == ships_saved and _g.stars[target]["planets"][0]["slots"] == slots_saved, [_g.day, day_saved, _g.ships.size(), ships_saved])
+	_g._rebuild_map()
+	_g.advance_days(30)
+	_check("the opened game carries on", _g.day == day_saved + 30)
+
+	# --- Leave and unload ---------------------------------------------------------------------------------
+	reply = _run({"cmd": "soular_leave"})
+	await _frames(5)
+	_check("Leave goes back to the start world", reply.get("ok", false) and _run({"cmd": "projects_current"}).get("name") != "soular", reply)
+	_check("the bridge is gone and nothing runs", _g._bridge == null and not _g.running and not _g.is_processing())
+	var shown := false
+	for p in ["soular_top", "soular_out", "soular_sel", "soular_card"]:
+		var got := _run({"cmd": "ui_get", "id_panel": p})
+		if got.get("ok", false) and got["panel"]["visible"]: shown = true
+	_check("its windows are hidden", not shown)
+	reply = await _r({"cmd": "soular_start"})
+	await _frames(5)
+	_check("going back opens the saved game", reply.get("ok", false) and _g._have_game and _g.day >= day_saved, [reply, _g.day])
+	_run({"cmd": "code_unload", "name": "soular"})
+	await _frames(5)
+	var left_panels := 0
+	for p in ["soular", "soular_top", "soular_out", "soular_sel", "soular_card"]:
+		if _run({"cmd": "ui_get", "id_panel": p}).get("ok", false): left_panels += 1
+	_check("unloading removes its windows", left_panels == 0, left_panels)
+	var env := (ctx["world"].get_parent() as Node).get_node_or_null("WorldEnvironment") as WorldEnvironment
+	_check("unloading puts the room back", env == null or env.environment.background_color != Color(0.01, 0.012, 0.03))
+	_finish()
+
+
+func _finish() -> void:
+	print("RESULT %d passed, %d failed" % [_passes, _fails])
+	get_tree().quit(0 if _fails == 0 else 1)
