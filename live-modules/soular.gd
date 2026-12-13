@@ -1,0 +1,3068 @@
+extends SlopitectModule
+
+# Slopitect live module: soular, the "SOUL-ar System" space strategy game.
+# A galaxy of stars joined by hyperlanes floats over a round holo table on
+# a dark bridge. You and rival empires start at home stars, send surveyors
+# out to chart systems, build outposts to claim them, settle worlds with
+# colony ships and fill each world's hex slots with districts. Time runs
+# in real time (a day a second at speed 1) and pauses whenever you like.
+# Our own game in the space 4X genre: every name, number and picture here
+# is made for it.
+#
+# Step 1 of 4 (design doc "Space 4X game design"): the galaxy, exploring,
+# outposts, colonies, districts, a small monthly economy and rivals that
+# expand. Research, fleets and combat, diplomacy and events come next.
+#
+# Controls (through controls.gd's actions, only while a game runs):
+#   right trigger ("point")   pick the star, planet you point at (a window
+#                             you point at gets the trigger instead).
+#                             With one of your ships picked, pointing at a
+#                             star sends it there. Picking the picked star
+#                             again opens its system.
+#   either grip               hold and move to pan the map; both grips:
+#                             pull apart / together to zoom, twist to turn
+#   A ("right_a")             pause / play
+#   B ("right_b")             back (system to galaxy, then clear the pick)
+#   Y ("left_y")              show / hide the Outliner and Selection windows
+# Walk round the table with the stick as always.
+#
+# Windows (all vrui): the game window (new game, play, leave), the top bar
+# (date, speed, resources), the Outliner (worlds and ships), Selection (what
+# you picked and what you can do with it) and the planet card (Overview,
+# Build: the hex slots, Shipyard, Fleets).
+#
+# Its own world: like Stackwild and Holdout, "soular" (a project) is made
+# the first time; the Menu's tile or soular_start goes there, Leave goes
+# back. The game is kept in that world's folder (soular.json,
+# lib.world_file): saved on Leave, Save, unload and every game year.
+#
+# Quest 1: stars, lanes, territory and ships are a few MultiMeshes and one
+# line mesh in an additive, unlit holo material clipped to the table's
+# edge; the economy thinks once a game month; nothing runs outside the
+# world or while no game is being played.
+#
+# Signals: started(), stopped(), month_passed(day), system_claimed(star,
+# empire), colony_founded(star, planet, empire), ship_arrived(ship, star).
+
+signal started()
+signal stopped()
+signal month_passed(day: int)
+signal system_claimed(star: int, empire: int)
+signal colony_founded(star: int, planet: int, empire: int)
+signal ship_arrived(ship: int, star: int)
+
+const TITLE := "SOUL-ar System"
+const PANEL := "soular"
+const TOP := "soular_top"
+const OUT := "soular_out"
+const SEL := "soular_sel"
+const CARD := "soular_card"
+const PANELS := [PANEL, TOP, OUT, SEL, CARD]
+const PANEL_SIZE := Vector2(0.82, 0.66)
+const CARD_SIZE := Vector2(0.92, 0.66)
+const SIDE_SIZE := Vector2(0.56, 0.7)
+const TOP_SIZE := Vector2(1.1, 0.16)
+const WORLD := "soular"
+const SETTINGS_PATH := "user://soular.json"
+const SAVE_FILE := "soular.json"
+const SAVE_VERSION := 1
+const DEFAULTS := {"size": "small", "shape": "spiral", "climate": "temperate", "color": 0, "sounds": true}
+
+# --- The galaxy ---
+const SIZES := {
+	"small": {"stars": 60, "empires": 4, "gap": 0.13},
+	"medium": {"stars": 120, "empires": 6, "gap": 0.09},
+	"large": {"stars": 200, "empires": 8, "gap": 0.07},
+}
+const SIZE_ORDER := ["small", "medium", "large"]
+const SIZE_LABELS := {"small": "Small", "medium": "Medium", "large": "Large"}
+const SHAPES := ["spiral", "disc", "ring", "cluster"]
+const SHAPE_LABELS := {"spiral": "Spiral", "disc": "Disc", "ring": "Ring", "cluster": "Cluster"}
+const MAX_LANE := 0.42          # galaxy units (the galaxy is 1 across from the middle)
+const STAR_KINDS := {
+	# weight, colour, size on the table, planets [min, max]
+	"yellow": {"w": 30, "color": Color(1.0, 0.86, 0.45), "r": 1.0, "planets": [2, 6], "name": "Yellow star"},
+	"red": {"w": 28, "color": Color(1.0, 0.45, 0.32), "r": 0.8, "planets": [1, 5], "name": "Red dwarf"},
+	"white": {"w": 12, "color": Color(0.85, 0.92, 1.0), "r": 0.9, "planets": [1, 5], "name": "White star"},
+	"blue": {"w": 8, "color": Color(0.45, 0.65, 1.0), "r": 1.3, "planets": [1, 4], "name": "Blue giant"},
+	"binary": {"w": 8, "color": Color(1.0, 0.75, 0.55), "r": 1.15, "planets": [1, 4], "name": "Binary pair"},
+	"dwarf": {"w": 6, "color": Color(0.75, 0.8, 0.95), "r": 0.6, "planets": [0, 3], "name": "Faint dwarf"},
+	"neutron": {"w": 4, "color": Color(0.65, 0.95, 1.0), "r": 0.55, "planets": [0, 2], "name": "Neutron star"},
+	"hole": {"w": 4, "color": Color(0.55, 0.3, 0.8), "r": 0.9, "planets": [0, 2], "name": "Black hole"},
+}
+const HABITABLE := ["temperate", "ocean", "jungle", "arid", "frozen"]
+const CLIMATE_LABELS := {"temperate": "Temperate", "ocean": "Ocean", "jungle": "Jungle", "arid": "Arid", "frozen": "Frozen",
+	"barren": "Barren", "molten": "Molten", "gas": "Gas giant"}
+const CLIMATE_COLORS := {"temperate": Color(0.35, 0.75, 0.4), "ocean": Color(0.25, 0.5, 1.0), "jungle": Color(0.2, 0.6, 0.25),
+	"arid": Color(0.85, 0.65, 0.35), "frozen": Color(0.8, 0.92, 1.0), "barren": Color(0.55, 0.5, 0.48),
+	"molten": Color(1.0, 0.4, 0.15), "gas": Color(0.85, 0.7, 0.55)}
+# How well a species from one climate lives on another (both ways).
+const KIN := {"temperate": ["ocean", "jungle", "arid", "frozen"], "ocean": ["temperate", "jungle"], "jungle": ["temperate", "ocean"],
+	"arid": ["temperate"], "frozen": ["temperate"]}
+const SETTLE_MIN := 0.3         # the least habitability a colony ship settles
+# What each kind of world is good and bad at: yield multipliers by district.
+const CLIMATE_YIELDS := {"temperate": {"farm": 1.25}, "ocean": {"farm": 1.5, "mine": 0.75}, "jungle": {"farm": 1.25, "lab": 1.25},
+	"arid": {"mine": 1.25, "farm": 0.75}, "frozen": {"lab": 1.5, "farm": 0.5}, "barren": {"mine": 1.5}, "molten": {"mine": 1.5, "power": 1.25}, "gas": {"power": 1.5}}
+const SYLLABLES := ["ka", "ro", "vel", "an", "dus", "mir", "tor", "se", "li", "qua", "zen", "or", "bel", "thi", "ra", "nox",
+	"ul", "ce", "ar", "ix", "pho", "lum", "eth", "sa", "ko", "vi", "ter", "on", "gal", "ny", "ves", "du", "hal", "io", "mar", "ek"]
+const EMPIRE_WORDS := ["Union", "Concord", "Dominion", "Collective", "Assembly", "League", "Directorate", "Commonwealth", "Accord", "Hegemony"]
+const COLORS := [Color("#4a9cff"), Color("#3fd17a"), Color("#ffb340"), Color("#c46bff"), Color("#ff5c5c"), Color("#3fe0d0"), Color("#ff7ad9"), Color("#e8e86a")]
+const COLOR_LABELS := ["Blue", "Green", "Amber", "Violet", "Red", "Teal", "Pink", "Yellow"]
+const ROMAN := ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
+
+# --- Time and the economy ---
+const SPEEDS := [0, 1, 2, 4]    # days a second
+const MONTH := 30
+const YEAR := 360
+const RES := ["energy", "ore", "food", "alloy", "research", "sway"]
+const RES_LABELS := {"energy": "Energy", "ore": "Ore", "food": "Food", "alloy": "Alloy", "research": "Research", "sway": "Sway"}
+const START_RES := {"energy": 100, "ore": 120, "food": 80, "alloy": 100, "research": 0, "sway": 50}
+const CAPITAL_YIELD := {"energy": 8, "ore": 6, "food": 6, "alloy": 4, "research": 3, "sway": 2}
+const COLONY_YIELD := {"energy": 1, "food": 1, "sway": 0.5}
+const OUTPOST_YIELD := {"energy": 1, "ore": 1}
+const SHIP_UPKEEP := {"energy": 1}
+const DISTRICTS := {
+	"power": {"name": "Power", "makes": {"energy": 4}},
+	"mine": {"name": "Mine", "makes": {"ore": 4}},
+	"farm": {"name": "Farm", "makes": {"food": 4}},
+	"lab": {"name": "Lab", "makes": {"research": 3}},
+	"foundry": {"name": "Foundry", "makes": {"alloy": 3, "ore": -2}},
+}
+const DISTRICT_ORDER := ["power", "mine", "farm", "lab", "foundry"]
+const DISTRICT_COST := {"ore": 40}
+const DISTRICT_DAYS := 20
+const MOON_SLOTS := 2
+const SHIPS := {
+	"surveyor": {"name": "Surveyor", "cost": {"alloy": 30}, "days": 20, "speed": 0.12},
+	"constructor": {"name": "Constructor", "cost": {"alloy": 40}, "days": 30, "speed": 0.09},
+	"colony": {"name": "Colony ship", "cost": {"alloy": 60, "food": 40}, "days": 45, "speed": 0.08},
+}
+const SHIP_ORDER := ["surveyor", "constructor", "colony"]
+const SURVEY_DAYS := 8
+const OUTPOST_COST := {"alloy": 40}
+const OUTPOST_DAYS := 20
+const SETTLE_DAYS := 15
+const MAX_LOG := 30
+
+# --- The bridge and the table (metres) ---
+const TABLE_R := 1.0
+const TABLE_H := 0.85
+const HOLO_Y := 0.14            # the galaxy's plane above the table top
+const HOLO_R := 0.85            # the galaxy's edge on the table at zoom 1
+const CLIP_R := 0.96
+const STAR_SIZE := 0.016
+const TABLE_AHEAD := 1.1        # the table's middle, in front of you when the world opens
+const ZOOM := [0.6, 6.0]
+const PICK_MIN := 0.022         # how near the ray must pass a star to pick it
+const ORBIT_R := [0.12, 0.8]    # the system view's innermost and outermost orbits
+
+const HOLO_SHADER := """
+shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, cull_disabled;
+uniform vec3 center;
+uniform float radius;
+uniform float glow = 1.0;
+varying vec3 wp;
+void vertex() {
+	wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+void fragment() {
+	if (distance(wp.xz, center.xz) > radius) { discard; }
+	ALBEDO = COLOR.rgb * glow;
+	ALPHA = COLOR.a;
+}
+"""
+
+var running := false
+var settings := DEFAULTS.duplicate(true)
+
+# The game: everything here is saved (stars and planets are made again from the seed).
+var game_seed := 0
+var size_name := "small"
+var shape := "spiral"
+var day := 0
+var speed := 1
+var stars: Array = []           # {name, pos (Vector2), kind, lanes [ids], owner, anomaly, planets [...]}
+var empires: Array = []         # {name, color, climate, home, res {}, ai, known PackedByteArray (0 unseen, 1 seen, 2 surveyed)}
+var ships: Array = []           # {id, kind, empire, name, at, path [], prog, task, left, star, planet}
+var log_lines: Array = []       # newest last
+var selected := {}              # {"star": i} | {"star": i, "planet": p} | {"ship": id}
+var view := "galaxy"            # galaxy | system
+var view_star := -1
+var _next_ship := 1
+var _day_t := 0.0
+var _have_game := false
+
+var _lib: SlopitectModule
+var _controls: SlopitectModule
+var _audio: SlopitectModule
+var _bridge: Node3D             # the room and the table, its middle at the table's foot
+var _holo: Node3D               # the map: panned, zoomed and turned by the grips
+var _galaxy_node: Node3D
+var _system_node: Node3D
+var _star_mm: MultiMeshInstance3D
+var _hex_mm: MultiMeshInstance3D
+var _ship_mm: MultiMeshInstance3D
+var _lanes_mesh: MeshInstance3D
+var _hover_ring: MeshInstance3D
+var _pick_ring: MeshInstance3D
+var _hover_label: Label3D
+var _holo_mat: ShaderMaterial
+var _planet_nodes: Array = []   # system view: {node, moons [], label, orbit_r, phase, speed}
+var _sys_ships: Array = []      # system view: {node, ship id, phase}
+var _swapped := {}
+var _save_path := ""
+var _return_to := ""
+var _confirm_new := false
+var _held := false              # the game window is open during a game: buttons go to it
+var _hover := {}                # what the ray points at: {"star": i} or {"planet": p}
+var _grips := {}                # hand -> the controller's place when that grip went down
+var _grip_start := {}           # {"pos", "zoom", "turn", "mid", "span", "angle"}
+var _zoom := 1.0
+var _turn := 0.0
+var _pan := Vector2.ZERO        # metres on the table
+var _ui_due := {}               # panel -> true: redraw at the next chance
+var _ui_t := 0.0
+var _top_t := 0.0
+var _pick_slot := -1            # Build tab: the empty slot being filled
+var _sounds := {}
+var _drone := -1
+var last_sound := ""
+
+
+func setup() -> String:
+	register("soular_start", _start, "play SOUL-ar System (goes to its world first; starts a new game if there's none)")
+	register("soular_stop", _stop, "stop playing (you stay in the SOUL-ar world)")
+	register("soular_status", _status, "the game: day, speed, your empire's resources and income, your worlds and ships, what's picked, the view, the latest news")
+	register("soular_set", _set_command, "the game's settings (usable in the headset): size (small, medium, large), shape (spiral, disc, ring, cluster), climate (temperate, ocean, jungle, arid, frozen), color (0 to 7) for new games; sounds (true/false)")
+	register("soular_do", _do, "the windows: act = toggle (goes to the SOUL-ar world first), show, hide, start, leave, new, panels (Outliner and Selection), card (the planet card)")
+	register("soular_leave", _leave, "save, stop and go back from the SOUL-ar world to the world you came from")
+	register("soular_new", _new_command, "start a new game: optional seed, size, shape, climate, color; replace true is needed when a game exists (it's lost)")
+	register("soular_save", _save_command, "save the game now")
+	register("soular_speed", _speed_command, "game speed: speed 0 (pause), 1, 2 or 4 days a second")
+	register("soular_select", _select_command, "pick something: star (number), optional planet (number in that system), or ship (id); nothing clears the pick")
+	register("soular_view", _view_command, "the map: view galaxy, or view system with star (number)")
+	register("soular_order", _order_command, "order one of your ships: ship (id), act = move (star), survey (star), outpost (star), settle (star, planet), stop")
+	register("soular_build", _build_command, "build at one of your worlds: star, planet, then ship (surveyor, constructor, colony) or slot (number) with district (power, mine, farm, lab, foundry)")
+	register("soular_star", _star_command, "what you know of a star: star (number): name, kind, owner, lanes, planets (if surveyed)")
+	set_process(false)
+	return ""
+
+
+func lib_ready(lib) -> void:
+	_lib = lib
+	if lib == null:
+		_controls = null
+		_audio = null
+		return
+	_load_settings()
+	lib.watch(self, "controls", _controls_here, _controls_gone)
+	lib.watch(self, "audio", _audio_here, _audio_gone)
+	lib.follow(self, "projects", "project_changed", _on_world_changed)
+	for ui_name in ["vrui", "ui"]:
+		lib.follow(self, ui_name, "panel_shown", _panel_shown)
+	if _projects() != null and in_world():
+		_stage_on()
+	lib.touch(self)
+
+
+func _controls_here(controls: SlopitectModule) -> void:
+	_controls = controls
+
+
+func _controls_gone(_old: SlopitectModule) -> void:
+	_controls = null
+
+
+func _audio_here(audio: SlopitectModule) -> void:
+	_audio = audio
+	if _bridge != null:
+		_start_drone()
+
+
+func _audio_gone(_old: SlopitectModule) -> void:
+	_audio = null
+	_drone = -1
+
+
+func _exit_tree() -> void:
+	_stop_game()
+	_save_game()
+	_stage_off()
+	for p in PANELS:
+		ctx["server"].run({"cmd": "ui_remove", "id_panel": p})
+
+
+# --- Menu, Settings, windows ------------------------------------------------------
+
+func menu_info() -> Dictionary:
+	return {"id": "soular", "label": "SOUL-ar", "order": 63, "action": {"cmd": "soular_do", "act": "toggle"}}
+
+
+func hand_info() -> Dictionary:
+	return {"id": "soular", "label": "SOUL-ar", "order": 63, "action": {"cmd": "soular_do", "act": "toggle"}}
+
+
+func settings_info() -> Dictionary:
+	var sizes := []
+	for s in SIZE_ORDER:
+		sizes.append({"label": SIZE_LABELS[s], "value": s})
+	var shapes := []
+	for s in SHAPES:
+		shapes.append({"label": SHAPE_LABELS[s], "value": s})
+	return {"title": TITLE, "order": 48, "settings": [
+		{"id": "size", "type": "choice", "label": "Galaxy size for new games", "value": settings["size"], "options": sizes, "columns": 3,
+			"set": {"cmd": "soular_set", "size": "{value}"}},
+		{"id": "shape", "type": "choice", "label": "Galaxy shape for new games", "value": settings["shape"], "options": shapes, "columns": 4,
+			"set": {"cmd": "soular_set", "shape": "{value}"}},
+		{"id": "sounds", "type": "toggle", "label": "Game sounds", "value": settings["sounds"],
+			"set": {"cmd": "soular_set", "sounds": "{value}"}},
+		{"id": "start", "type": "button", "label": "Play", "set": {"cmd": "soular_start"}},
+		{"id": "save", "type": "button", "label": "Save the game now", "set": {"cmd": "soular_save"}},
+		{"id": "leave", "type": "button", "label": "Leave the SOUL-ar world", "set": {"cmd": "soular_leave"}},
+	]}
+
+
+# Before vrui.gd (0), whose window toggles are on A, B and Y too, and grab.gd
+# (on the grips); after pause (-10). Only while a game runs.
+func action_order() -> int:
+	return -6
+
+
+func on_action(action: String, down: bool) -> bool:
+	if not running or _held:
+		return false
+	match action:
+		"point":
+			if down and _pointing_at_window():
+				return false
+			if down:
+				_tap()
+			return true
+		"grab_left", "grab_right":
+			var hand := "left" if action == "grab_left" else "right"
+			if down and hand == "right" and _pointing_at_window():
+				return false
+			_grip(hand, down)
+			return true
+		"right_a":
+			if down:
+				_speed_command({"speed": 0 if speed > 0 else _last_speed})
+			return true
+		"right_b":
+			if down:
+				_back()
+			return true
+		"left_y":
+			if down:
+				_toggle_side_panels()
+			return true
+	return false
+
+
+var _last_speed := 1
+
+
+func _pointing_at_window() -> bool:
+	var ui: SlopitectModule = _lib.module("vrui") if _lib else null
+	return ui != null and ui.has_method("pointing") and not String(ui.call("pointing")).is_empty()
+
+
+func _run(request: Dictionary) -> Dictionary:
+	return ctx["server"].run(request)
+
+
+func _has_ui() -> bool:
+	return ctx["modules"].module("vrui") != null or ctx["modules"].module("ui") != null
+
+
+func _panel_exists(id_panel: String) -> bool:
+	return _has_ui() and _run({"cmd": "ui_get", "id_panel": id_panel}).get("ok", false)
+
+
+func _shown(id_panel: String) -> bool:
+	var got := _run({"cmd": "ui_get", "id_panel": id_panel}) if _has_ui() else {}
+	return got.get("ok", false) and got.get("panel", {}).get("visible", false)
+
+
+func _hide(id_panel: String) -> void:
+	if _panel_exists(id_panel):
+		_run({"cmd": "ui_show", "id_panel": id_panel, "visible": false})
+
+
+func _do(request: Dictionary) -> Dictionary:
+	match request.get("act"):
+		"toggle":
+			if in_world() and _shown(PANEL):
+				_hide(PANEL)
+				return {"ok": true, "shown": false}
+			var problem := _enter()
+			if not problem.is_empty():
+				return {"ok": false, "error": problem}
+			return _show_window()
+		"show":
+			return _show_window()
+		"hide":
+			_hide(PANEL)
+			return {"ok": true, "shown": false}
+		"start":
+			return _start({})
+		"leave":
+			return _leave({})
+		"new":
+			if _have_game and not _confirm_new:
+				_confirm_new = true
+				_build_window()
+				return {"ok": true, "asking": true}
+			_confirm_new = false
+			var made := _new_command({"replace": true})
+			if made.get("ok", false):
+				_start({})
+			return made
+		"panels":
+			return _toggle_side_panels()
+		"card":
+			if not selected.has("planet"):
+				return {"ok": false, "error": "pick a planet first"}
+			_show_card()
+			return {"ok": true}
+		"noop":
+			return {"ok": true}
+		"close_card":
+			_hide(CARD)
+			return {"ok": true}
+		"pick_slot":
+			_pick_slot = int(request.get("slot", -1))
+			_due(CARD)
+			return {"ok": true}
+		"pick_color", "pick_climate", "pick_size", "pick_shape":
+			var key: String = {"pick_color": "color", "pick_climate": "climate", "pick_size": "size", "pick_shape": "shape"}[request["act"]]
+			return _set_command({key: request.get("value")})
+	return {"ok": false, "error": "\"act\" must be toggle, show, hide, start, leave, new, panels or card"}
+
+
+func _show_window() -> Dictionary:
+	if not is_inside_tree():
+		return {"ok": false, "error": "SOUL-ar is unloading"}
+	if not _has_ui():
+		return {"ok": false, "error": "the SOUL-ar window needs the vrui module"}
+	var problem := _build_window()
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	_run({"cmd": "ui_show", "id_panel": PANEL, "visible": true})
+	return {"ok": true, "shown": true}
+
+
+func _panel_shown(id_panel: String, on: bool) -> void:
+	if id_panel == PANEL:
+		_held = on and running
+		_grips.clear()
+		_show_hover(false)
+
+
+func _show_if_idle() -> void:
+	if not running and is_inside_tree():
+		_show_window()
+
+
+# A panel to redraw soon (the next frame the game runs, at most twice a second).
+func _due(id_panel: String) -> void:
+	_ui_due[id_panel] = true
+	if _bridge != null:
+		set_process(true)
+
+
+func _put_panel(id_panel: String, title: String, size: Vector2, els: Array, extra := {}) -> String:
+	var request := {"id_panel": id_panel, "elements": els}
+	if _panel_exists(id_panel):
+		request["cmd"] = "ui_update"
+		for k in extra:
+			if k in ["pages", "title"]:
+				request[k] = extra[k]
+	else:
+		request.merge({"cmd": "ui_add", "title": title, "size": [size.x, size.y], "chrome": true, "visible": false})
+		request.merge(extra)
+	var reply := _run(request)
+	return "" if reply.get("ok", false) else "%s: %s" % [id_panel, reply.get("error", "couldn't be drawn")]
+
+
+func _build_window() -> String:
+	if not _has_ui():
+		return "the SOUL-ar window needs the vrui module"
+	var els := []
+	var w := PANEL_SIZE.x - 0.08
+	var y := PANEL_SIZE.y / 2.0 - 0.08
+	var third := [w / 3.0 - 0.02, 0.06]
+	els.append({"type": "text", "id": "status", "text": _window_text(), "at": [0.0, y - 0.02], "width": w})
+	y -= 0.15
+	if _have_game and not _confirm_new:
+		els.append({"type": "button", "id": "play", "label": "Resume" if running else "Play", "at": [-w / 3.0, y], "size": third, "color": "ok",
+			"action": {"cmd": "soular_start"}})
+		els.append({"type": "button", "id": "save", "label": "Save", "at": [0.0, y], "size": third, "color": "button",
+			"action": {"cmd": "soular_save"}})
+		els.append({"type": "button", "id": "leave", "label": "Leave", "at": [w / 3.0, y], "size": third, "color": "button",
+			"action": {"cmd": "soular_leave"}})
+		y -= 0.1
+	els.append({"type": "text", "id": "size_head", "text": "New game: galaxy size and shape", "color": "muted", "at": [0.0, y + 0.06], "width": w})
+	for i in SIZE_ORDER.size():
+		var s: String = SIZE_ORDER[i]
+		els.append({"type": "button", "id": "size_" + s, "label": SIZE_LABELS[s], "at": [(i - 1) * w / 3.0, y], "size": [w / 3.0 - 0.02, 0.05],
+			"color": "accent" if settings["size"] == s else "button", "action": {"cmd": "soular_do", "act": "pick_size", "value": s}})
+	y -= 0.065
+	for i in SHAPES.size():
+		var s: String = SHAPES[i]
+		els.append({"type": "button", "id": "shape_" + s, "label": SHAPE_LABELS[s], "at": [(i - 1.5) * w / 4.0, y], "size": [w / 4.0 - 0.02, 0.05],
+			"color": "accent" if settings["shape"] == s else "button", "action": {"cmd": "soular_do", "act": "pick_shape", "value": s}})
+	y -= 0.09
+	els.append({"type": "text", "id": "kin_head", "text": "Your people's home climate and colour", "color": "muted", "at": [0.0, y + 0.06], "width": w})
+	for i in HABITABLE.size():
+		var c: String = HABITABLE[i]
+		els.append({"type": "button", "id": "climate_" + c, "label": CLIMATE_LABELS[c], "at": [(i - 2) * w / 5.0, y], "size": [w / 5.0 - 0.015, 0.05],
+			"color": "accent" if settings["climate"] == c else "button", "action": {"cmd": "soular_do", "act": "pick_climate", "value": c}})
+	y -= 0.065
+	for i in COLORS.size():
+		var col: Color = COLORS[i]
+		els.append({"type": "button", "id": "color_%d" % i, "label": ("[%s]" if int(settings["color"]) == i else "%s") % COLOR_LABELS[i],
+			"at": [(i - 3.5) * w / 8.0, y], "size": [w / 8.0 - 0.01, 0.05], "color": "#" + col.darkened(0.35).to_html(false),
+			"action": {"cmd": "soular_do", "act": "pick_color", "value": i}})
+	y -= 0.085
+	els.append({"type": "button", "id": "new", "label": "Sure? Press again" if _confirm_new else "New game", "at": [-w / 4.0, y], "size": [w / 2.0 - 0.02, 0.06],
+		"color": "notice" if _confirm_new else ("button" if _have_game else "ok"), "action": {"cmd": "soular_do", "act": "new"}})
+	els.append({"type": "button", "id": "leave2" if _have_game else "leave", "label": "Leave", "at": [w / 4.0, y], "size": [w / 2.0 - 0.02, 0.06], "color": "button",
+		"action": {"cmd": "soular_leave"}})
+	y -= 0.08
+	els.append({"type": "text", "id": "help", "color": "muted", "at": [0.0, y], "width": w,
+		"text": "Trigger: pick / send   Grips: pan, zoom, turn\nA: pause   B: back   Y: side windows"})
+	return _put_panel(PANEL, TITLE, PANEL_SIZE, els)
+
+
+func _window_text() -> String:
+	if not _have_game:
+		return "Chart a galaxy, claim its stars and settle new worlds.\nPick a galaxy and your people, then New game."
+	var you: Dictionary = empires[0]
+	var mine := _owned_stars(0).size()
+	return "%s, %s.\n%d systems, %d worlds, %d ships. %s." % [you["name"], _date(), mine, _colonies_of(0).size(), _ships_of(0).size(),
+		"Playing" if running else "Paused" if speed == 0 else "Ready"]
+
+
+func _toggle_side_panels() -> Dictionary:
+	if not _has_ui() or _bridge == null:
+		return {"ok": false, "error": "the side windows need the vrui module and the SOUL-ar world"}
+	var on := not _shown(OUT)
+	if on:
+		_build_side()
+	for p in [OUT, SEL]:
+		if _panel_exists(p):
+			_run({"cmd": "ui_show", "id_panel": p, "visible": on})
+	return {"ok": true, "shown": on}
+
+
+# --- The world panels: top bar, Outliner, Selection ----------------------------------
+
+# Where a world panel goes: around the table, facing where you stood when it opened.
+func _panel_place(side: float, ahead: float, height: float) -> Dictionary:
+	var b := _bridge.global_transform
+	var at := b * Vector3(side, height, ahead)
+	var you := b * Vector3(0, height, TABLE_AHEAD)
+	var to := you - at
+	var yaw := rad_to_deg(atan2(to.x, to.z))
+	return {"place": "world", "position": [at.x, at.y, at.z], "rotation": [0.0, yaw, 0.0], "keep_place": true}
+
+
+func _build_top() -> void:
+	if not _has_ui() or _bridge == null or not _have_game:
+		return
+	var els := []
+	var w := TOP_SIZE.x - 0.04
+	els.append({"type": "text", "id": "date", "text": _date(), "at": [-w / 2.0 + 0.12, 0.035], "width": 0.24})
+	for i in SPEEDS.size():
+		var s: int = SPEEDS[i]
+		els.append({"type": "button", "id": "speed_%d" % s, "label": "Pause" if s == 0 else "%dx" % s, "at": [-w / 2.0 + 0.3 + i * 0.1, 0.035], "size": [0.09, 0.045],
+			"color": "accent" if speed == s else "button", "action": {"cmd": "soular_speed", "speed": s}})
+	els.append({"type": "button", "id": "menu", "label": "Game", "at": [w / 2.0 - 0.06, 0.035], "size": [0.1, 0.045], "color": "button",
+		"action": {"cmd": "soular_do", "act": "show"}})
+	els.append({"type": "text", "id": "res", "text": _res_line(0), "at": [0.0, -0.035], "width": w})
+	var place := _panel_place(0.0, -0.75, 1.62)
+	if _panel_exists(TOP):
+		_run({"cmd": "ui_update", "id_panel": TOP, "elements": els})
+	else:
+		var request := {"cmd": "ui_add", "id_panel": TOP, "title": TITLE, "size": [TOP_SIZE.x, TOP_SIZE.y], "chrome": false, "visible": true, "scale": 1.3}
+		request.merge(place)
+		_run(request)
+
+
+func _update_top_line() -> void:
+	if _panel_exists(TOP):
+		_run({"cmd": "ui_element_update", "id_panel": TOP, "id_element": "date", "text": _date()})
+		_run({"cmd": "ui_element_update", "id_panel": TOP, "id_element": "res", "text": _res_line(0)})
+
+
+func _res_line(e: int) -> String:
+	var income := income_of(e)
+	var parts := []
+	for r in RES:
+		var v := float(empires[e]["res"][r])
+		var d := float(income[r])
+		parts.append("%s %d (%s%s)" % [RES_LABELS[r], int(v), "+" if d >= 0.0 else "", _num(d)])
+	return "   ".join(parts)
+
+
+func _num(v: float) -> String:
+	return str(int(v)) if is_equal_approx(v, roundf(v)) else "%.1f" % v
+
+
+func _build_side() -> void:
+	if not _has_ui() or _bridge == null or not _have_game:
+		return
+	for problem in [_build_outliner(), _build_selection()]:
+		if not problem.is_empty():
+			push_warning("SOUL-ar: " + problem)
+
+
+func _build_outliner() -> String:
+	var els := []
+	var w := SIDE_SIZE.x - 0.05
+	var y := SIDE_SIZE.y / 2.0 - 0.07
+	els.append({"type": "text", "id": "worlds_head", "text": "Worlds", "color": "muted", "at": [0.0, y], "width": w})
+	y -= 0.055
+	var shown := 0
+	for c in _colonies_of(0):
+		if shown >= 6:
+			break
+		var s: int = c[0]
+		var p: int = c[1]
+		var planet: Dictionary = stars[s]["planets"][p]
+		els.append({"type": "button", "id": "w_%d_%d" % [s, p], "label": planet["name"], "at": [0.0, y], "size": [w, 0.045],
+			"color": "accent" if selected.get("star", -1) == s and selected.get("planet", -1) == p else "button",
+			"action": {"cmd": "soular_select", "star": s, "planet": p}})
+		y -= 0.052
+		shown += 1
+	y -= 0.01
+	els.append({"type": "text", "id": "ships_head", "text": "Ships", "color": "muted", "at": [0.0, y], "width": w})
+	y -= 0.055
+	shown = 0
+	for ship in _ships_of(0):
+		if shown >= 6:
+			break
+		els.append({"type": "button", "id": "s_%d" % ship["id"], "label": "%s: %s" % [ship["name"], _ship_doing(ship)], "at": [0.0, y], "size": [w, 0.045],
+			"color": "accent" if selected.get("ship", -1) == ship["id"] else "button",
+			"action": {"cmd": "soular_select", "ship": ship["id"]}})
+		y -= 0.052
+		shown += 1
+	y -= 0.01
+	var news := log_lines.slice(maxi(0, log_lines.size() - 3))
+	news.reverse()
+	els.append({"type": "text", "id": "news", "text": "\n".join(news), "color": "muted", "at": [0.0, maxf(y - 0.06, -SIDE_SIZE.y / 2.0 + 0.08)], "width": w})
+	var extra := _panel_place(-1.4, 0.15, 1.35)
+	extra["scale"] = 1.2
+	return _put_panel(OUT, "Outliner", SIDE_SIZE, els, extra)
+
+
+func _build_selection() -> String:
+	var els := []
+	var w := SIDE_SIZE.x - 0.05
+	var y := SIDE_SIZE.y / 2.0 - 0.07
+	var text := "Nothing picked.\nPoint at a star and pull the trigger."
+	var buttons := []   # [id, label, action, colour]
+	if selected.has("ship"):
+		var ship := ship_by_id(int(selected["ship"]))
+		if not ship.is_empty():
+			text = "%s (%s)\n%s\nAt %s." % [ship["name"], SHIPS[ship["kind"]]["name"], _ship_doing(ship), stars[ship["at"]]["name"]]
+			if ship["empire"] == 0:
+				text += "\nPoint at a star to send it there."
+				var here: int = ship["at"]
+				if ship["kind"] == "constructor" and ship["path"].is_empty() and _can_outpost(0, here).is_empty():
+					buttons.append(["outpost", "Build outpost here (40 alloy)", {"cmd": "soular_order", "ship": ship["id"], "act": "outpost", "star": here}, "ok"])
+				if ship["kind"] == "colony" and ship["path"].is_empty():
+					for p in stars[here]["planets"].size():
+						if _can_settle(0, here, p).is_empty():
+							var pl: Dictionary = stars[here]["planets"][p]
+							buttons.append(["settle_%d" % p, "Settle %s (%d%%)" % [pl["name"], int(habitability(0, pl) * 100)],
+								{"cmd": "soular_order", "ship": ship["id"], "act": "settle", "star": here, "planet": p}, "ok"])
+				if not ship["path"].is_empty() or ship["task"] != "":
+					buttons.append(["stop", "Stop", {"cmd": "soular_order", "ship": ship["id"], "act": "stop"}, "button"])
+	elif selected.has("star"):
+		var s := int(selected["star"])
+		text = _star_text(s, 0)
+		if selected.has("planet"):
+			var p := int(selected["planet"])
+			var pl: Dictionary = stars[s]["planets"][p]
+			text = "%s\n%s, size %d%s\nHabitability for you: %d%%" % [pl["name"], CLIMATE_LABELS[pl["climate"]], pl["size"],
+				", %d moon%s" % [pl["moons"], "" if pl["moons"] == 1 else "s"] if pl["moons"] > 0 else "", int(habitability(0, pl) * 100)]
+			if pl["owner"] >= 0:
+				text += "\nWorld of %s" % empires[pl["owner"]]["name"]
+			buttons.append(["card", "Planet card", {"cmd": "soular_do", "act": "card"}, "accent"])
+		else:
+			if view != "system" or view_star != s:
+				buttons.append(["open", "Open system", {"cmd": "soular_view", "view": "system", "star": s}, "accent"])
+			var known := _known(0, s)
+			if known < 2:
+				var sv := _idle_ship(0, "surveyor", s)
+				if not sv.is_empty():
+					buttons.append(["survey", "Send %s to survey" % sv["name"], {"cmd": "soular_order", "ship": sv["id"], "act": "survey", "star": s}, "ok"])
+			if _can_outpost(0, s).is_empty() or _can_outpost(0, s) == "no constructor there":
+				var cn := _idle_ship(0, "constructor", s)
+				if not cn.is_empty() and stars[s]["owner"] < 0:
+					buttons.append(["outpost", "Send %s: outpost" % cn["name"], {"cmd": "soular_order", "ship": cn["id"], "act": "outpost", "star": s}, "ok"])
+			if known == 2 and stars[s]["owner"] == 0:
+				var co := _idle_ship(0, "colony", s)
+				if not co.is_empty():
+					for p in stars[s]["planets"].size():
+						var pl: Dictionary = stars[s]["planets"][p]
+						if pl["owner"] < 0 and habitability(0, pl) >= SETTLE_MIN:
+							buttons.append(["settle_%d" % p, "Settle %s (%d%%)" % [pl["name"], int(habitability(0, pl) * 100)],
+								{"cmd": "soular_order", "ship": co["id"], "act": "settle", "star": s, "planet": p}, "ok"])
+	els.append({"type": "text", "id": "info", "text": text, "at": [0.0, y - 0.1], "width": w})
+	y = -0.02
+	for b in buttons.slice(0, 5):
+		els.append({"type": "button", "id": b[0], "label": b[1], "at": [0.0, y], "size": [w, 0.05], "color": b[3], "action": b[2]})
+		y -= 0.058
+	var extra := _panel_place(1.4, 0.15, 1.35)
+	extra["scale"] = 1.2
+	return _put_panel(SEL, "Selection", SIDE_SIZE, els, extra)
+
+
+func _star_text(s: int, e: int) -> String:
+	var star: Dictionary = stars[s]
+	var known := _known(e, s)
+	if known == 0:
+		return "Uncharted star.\nSend a ship to see it."
+	var t: String = "%s\n%s" % [star["name"], STAR_KINDS[star["kind"]]["name"]]
+	if star["owner"] >= 0:
+		t += ", held by %s" % empires[star["owner"]]["name"]
+	else:
+		t += ", unclaimed"
+	if known < 2:
+		return t + "\nNot surveyed yet."
+	var ps: Array = star["planets"]
+	if ps.is_empty():
+		t += "\nNo planets."
+	else:
+		var names := []
+		for pl in ps:
+			names.append("%s %s%s" % [pl["name"].get_slice(" ", pl["name"].get_slice_count(" ") - 1), CLIMATE_LABELS[pl["climate"]],
+				" (%d%%)" % int(habitability(e, pl) * 100) if habitability(e, pl) > 0.0 else ""])
+		t += "\n" + ", ".join(names)
+	if star["anomaly"]:
+		t += "\nSomething odd shows on the scans."
+	return t
+
+
+# --- The planet card ---------------------------------------------------------------
+
+func _show_card() -> void:
+	if not _has_ui():
+		return
+	_pick_slot = -1
+	_build_card()
+	_run({"cmd": "ui_show", "id_panel": CARD, "visible": true})
+
+
+func _build_card() -> String:
+	if not selected.has("planet"):
+		return "no planet picked"
+	var s := int(selected["star"])
+	var p := int(selected["planet"])
+	var pl: Dictionary = stars[s]["planets"][p]
+	var mine: bool = pl["owner"] == 0
+	var w := CARD_SIZE.x - 0.06
+	var top := CARD_SIZE.y / 2.0 - 0.12
+	var els := []
+	# Overview
+	var yields := planet_yield(s, p)
+	var lines := ["%s, %s world, size %d" % [pl["name"], CLIMATE_LABELS[pl["climate"]], pl["size"]],
+		"Owner: %s" % (empires[pl["owner"]]["name"] if pl["owner"] >= 0 else "nobody"),
+		"Habitability for you: %d%%" % int(habitability(0, pl) * 100)]
+	var mods := []
+	for k in CLIMATE_YIELDS.get(pl["climate"], {}):
+		mods.append("%s %d%%" % [DISTRICTS[k]["name"], int(CLIMATE_YIELDS[pl["climate"]][k] * 100)])
+	if not mods.is_empty():
+		lines.append("This world: " + ", ".join(mods))
+	if pl["owner"] >= 0:
+		var ys := []
+		for r in RES:
+			if not is_zero_approx(float(yields.get(r, 0.0))):
+				ys.append("%s %s%s" % [RES_LABELS[r], "+" if yields[r] > 0 else "", _num(yields[r])])
+		lines.append("Each month: " + (", ".join(ys) if not ys.is_empty() else "nothing yet"))
+		lines.append("Slots: %d used of %d" % [_used_slots(pl), pl["slots"].size()])
+	els.append({"type": "text", "id": "overview", "page": "Overview", "text": "\n".join(lines), "at": [0.0, top - 0.12], "width": w})
+	# Build: the hex slots, the planet's then each moon's
+	var dx := 0.098
+	var dy := 0.082
+	var planet_slots: int = int(pl["size"]) * 2
+	var per_row := 4
+	for i in pl["slots"].size():
+		var x: float
+		var y: float
+		if i < planet_slots:
+			var row: int = i / per_row
+			var col: int = i % per_row
+			x = -w / 2.0 + 0.07 + col * dx + (dx / 2.0 if row % 2 == 1 else 0.0)
+			y = top - 0.02 - row * dy
+		else:
+			var m: int = (i - planet_slots) / MOON_SLOTS
+			var k: int = (i - planet_slots) % MOON_SLOTS
+			x = w / 2.0 - 0.22 + k * dx + (dx / 2.0 if m % 2 == 1 else 0.0)
+			y = top - 0.06 - m * (dy + 0.05)
+			if k == 0:
+				els.append({"type": "text", "id": "moon_%d" % m, "page": "Build", "text": "Moon %s" % ROMAN[m], "color": "muted", "at": [x + dx / 2.0, y + 0.05], "width": 0.2})
+		var slot: String = pl["slots"][i]
+		var label := "+"
+		var color := "button"
+		var action := {}
+		if slot != "":
+			label = DISTRICTS[slot]["name"]
+			color = "ok"
+		elif pl.get("building", {}).get("slot", -1) == i:
+			label = "%s %dd" % [DISTRICTS[pl["building"]["kind"]]["name"], int(ceil(pl["building"]["left"]))]
+			color = "accent"
+		elif mine:
+			action = {"cmd": "soular_do", "act": "pick_slot", "slot": i}
+			if _pick_slot == i:
+				color = "hover"
+		else:
+			label = "-"
+		els.append({"type": "button", "id": "slot_%d" % i, "page": "Build", "label": label, "at": [x, y], "size": [dx - 0.01, dy - 0.012], "color": color,
+			"action": action if not action.is_empty() else {"cmd": "soular_do", "act": "noop"}})
+	var by := -CARD_SIZE.y / 2.0 + 0.1
+	if mine and _pick_slot >= 0 and _pick_slot < pl["slots"].size() and pl["slots"][_pick_slot] == "":
+		els.append({"type": "text", "id": "pick_head", "page": "Build", "text": "Build in this slot (40 ore, 20 days):", "color": "muted", "at": [0.0, by + 0.06], "width": w})
+		for i in DISTRICT_ORDER.size():
+			var k: String = DISTRICT_ORDER[i]
+			els.append({"type": "button", "id": "d_" + k, "page": "Build", "label": DISTRICTS[k]["name"], "at": [(i - 2) * w / 5.0, by], "size": [w / 5.0 - 0.015, 0.05],
+				"color": "accent", "action": {"cmd": "soular_build", "star": s, "planet": p, "slot": _pick_slot, "district": k}})
+	elif mine:
+		els.append({"type": "text", "id": "build_help", "page": "Build", "color": "muted", "at": [0.0, by], "width": w,
+			"text": "Press a + slot to build a district there." if pl.get("building", {}).is_empty() else "Building... one district at a time."})
+	else:
+		els.append({"type": "text", "id": "build_help", "page": "Build", "color": "muted", "at": [0.0, by], "width": w, "text": "Only your own worlds can build."})
+	# Shipyard
+	var yy := top - 0.02
+	if mine:
+		var yard: Dictionary = pl.get("yard", {})
+		els.append({"type": "text", "id": "yard_state", "page": "Shipyard", "at": [0.0, yy], "width": w,
+			"text": "Building %s: %d days left" % [SHIPS[yard["kind"]]["name"], int(ceil(yard["left"]))] if not yard.is_empty() else "The shipyard is free."})
+		yy -= 0.09
+		for k in SHIP_ORDER:
+			els.append({"type": "button", "id": "ship_" + k, "page": "Shipyard", "label": "%s (%s, %d days)" % [SHIPS[k]["name"], _cost_text(SHIPS[k]["cost"]), SHIPS[k]["days"]],
+				"at": [0.0, yy], "size": [w * 0.8, 0.055], "color": "button" if not yard.is_empty() else "accent",
+				"action": {"cmd": "soular_build", "star": s, "planet": p, "ship": k}})
+			yy -= 0.07
+	else:
+		els.append({"type": "text", "id": "yard_state", "page": "Shipyard", "at": [0.0, yy], "width": w, "text": "Only your own worlds have a shipyard."})
+	# Fleets: ships in this system
+	var here := []
+	for ship in ships:
+		if ship["at"] == s and ship["path"].is_empty():
+			here.append("%s (%s, %s)" % [ship["name"], SHIPS[ship["kind"]]["name"], empires[ship["empire"]]["name"]])
+	els.append({"type": "text", "id": "fleet", "page": "Fleets", "at": [0.0, top - 0.1], "width": w,
+		"text": "Ships in orbit here:\n" + "\n".join(here) if not here.is_empty() else "No ships here."})
+	var problem := _put_panel(CARD, pl["name"], CARD_SIZE, els, {"pages": ["Overview", "Build", "Shipyard", "Fleets"], "title": pl["name"]})
+	if not problem.is_empty():
+		push_warning("SOUL-ar: " + problem)
+	return problem
+
+
+func _cost_text(cost: Dictionary) -> String:
+	var parts := []
+	for r in cost:
+		parts.append("%d %s" % [cost[r], r])
+	return ", ".join(parts)
+
+
+# --- Settings ----------------------------------------------------------------------
+
+func _set_command(request: Dictionary) -> Dictionary:
+	var changed := []
+	if request.has("size"):
+		if not request["size"] in SIZES:
+			return {"ok": false, "error": "\"size\" must be small, medium or large"}
+		settings["size"] = request["size"]
+		changed.append("size")
+	if request.has("shape"):
+		if not request["shape"] in SHAPES:
+			return {"ok": false, "error": "\"shape\" must be spiral, disc, ring or cluster"}
+		settings["shape"] = request["shape"]
+		changed.append("shape")
+	if request.has("climate"):
+		if not request["climate"] in HABITABLE:
+			return {"ok": false, "error": "\"climate\" must be one of %s" % ", ".join(HABITABLE)}
+		settings["climate"] = request["climate"]
+		changed.append("climate")
+	if request.has("color"):
+		var c = request["color"]
+		if typeof(c) == TYPE_STRING and c.is_valid_int():
+			c = int(c)
+		if typeof(c) not in [TYPE_INT, TYPE_FLOAT] or int(c) < 0 or int(c) >= COLORS.size():
+			return {"ok": false, "error": "\"color\" must be 0 to %d" % (COLORS.size() - 1)}
+		settings["color"] = int(c)
+		changed.append("color")
+	if request.has("sounds"):
+		var on = request["sounds"]
+		if typeof(on) == TYPE_STRING:
+			on = on == "true"
+		if typeof(on) != TYPE_BOOL:
+			return {"ok": false, "error": "\"sounds\" must be true or false"}
+		settings["sounds"] = on
+		if not on and _drone >= 0 and _audio:
+			_audio.call("stop", _drone, 0.5)
+			_drone = -1
+		elif on and _bridge != null:
+			_start_drone()
+		changed.append("sounds")
+	if changed.is_empty():
+		return {"ok": false, "error": "give size, shape, climate, color or sounds"}
+	_save_settings()
+	if _lib:
+		_lib.touch(self)
+	if _panel_exists(PANEL):
+		_build_window()
+	return {"ok": true, "settings": settings.duplicate(), "changed": changed}
+
+
+func _load_settings() -> void:
+	if _lib == null:
+		return
+	var got = _lib.read_json(SETTINGS_PATH)
+	if typeof(got) != TYPE_DICTIONARY:
+		return
+	var saved = got.get("settings", {})
+	if typeof(saved) == TYPE_DICTIONARY:
+		if saved.get("size") in SIZES:
+			settings["size"] = saved["size"]
+		if saved.get("shape") in SHAPES:
+			settings["shape"] = saved["shape"]
+		if saved.get("climate") in HABITABLE:
+			settings["climate"] = saved["climate"]
+		if typeof(saved.get("color")) in [TYPE_INT, TYPE_FLOAT]:
+			settings["color"] = clampi(int(saved["color"]), 0, COLORS.size() - 1)
+		if typeof(saved.get("sounds")) == TYPE_BOOL:
+			settings["sounds"] = saved["sounds"]
+	if typeof(got.get("return_to")) == TYPE_STRING:
+		_return_to = got["return_to"]
+
+
+func _save_settings() -> void:
+	if _lib:
+		_lib.write_json(SETTINGS_PATH, {"settings": settings, "return_to": _return_to})
+
+
+# --- Its own world -----------------------------------------------------------------
+
+func _projects() -> SlopitectModule:
+	return _lib.module("projects") if _lib else null
+
+
+func in_world() -> bool:
+	return _projects() == null or _run({"cmd": "projects_current"}).get("name") == WORLD
+
+
+func _enter() -> String:
+	if _projects() == null:
+		_stage_on()
+		return ""
+	var here = _run({"cmd": "projects_current"}).get("name", "")
+	if here == WORLD:
+		_stage_on()
+		return ""
+	var exists: bool = _run({"cmd": "projects_list"}).get("projects", []).any(func(p): return p.get("name") == WORLD)
+	var before := _return_to
+	_return_to = here
+	var reply: Dictionary
+	if exists:
+		reply = _run({"cmd": "projects_open", "name": WORLD})
+	else:
+		reply = _run({"cmd": "projects_new", "name": WORLD, "modules": ["soular"], "open": true})
+	if not reply.get("ok", false):
+		_return_to = before
+		return "couldn't open the SOUL-ar world: %s" % reply.get("error", "?")
+	_save_settings()
+	_stage_on()
+	return ""
+
+
+func _leave(_request: Dictionary) -> Dictionary:
+	_stop_game()
+	_save_game()
+	for p in PANELS:
+		_hide(p)
+	if _projects() == null:
+		_stage_off()
+		return {"ok": true}
+	if not in_world():
+		return {"ok": true}
+	var back := _return_to if not _return_to.is_empty() and _return_to != WORLD else "start"
+	var reply := _run({"cmd": "projects_open", "name": back})
+	if not reply.get("ok", false) and back != "start":
+		back = "start"
+		reply = _run({"cmd": "projects_open", "name": back})
+	if not reply.get("ok", false):
+		return {"ok": false, "error": "couldn't go back to %s: %s" % [back, reply.get("error", "?")]}
+	_return_to = ""
+	_save_settings()
+	return {"ok": true, "back_in": back}
+
+
+func _on_world_changed(project: String, _folder: String) -> void:
+	if project == WORLD:
+		_stage_on()
+		_show_if_idle.call_deferred()
+	else:
+		_stop_game()
+		_save_game()
+		for p in PANELS:
+			_hide(p)
+		_stage_off()
+
+
+# --- Playing -----------------------------------------------------------------------
+
+func _start(_request: Dictionary) -> Dictionary:
+	var problem := _enter()
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	if not _have_game:
+		var made := _new_command({})
+		if not made.get("ok", false):
+			return made
+	running = true
+	_held = false
+	_grips.clear()
+	_hide(PANEL)
+	_build_top()
+	_build_side()
+	for p in [TOP, OUT, SEL]:
+		if _panel_exists(p):
+			_run({"cmd": "ui_show", "id_panel": p, "visible": true})
+	set_process(true)
+	started.emit()
+	return {"ok": true, "day": day, "empire": empires[0]["name"]}
+
+
+func _stop(_request: Dictionary) -> Dictionary:
+	var was := running
+	_stop_game()
+	if was and in_world() and _bridge != null:
+		_show_window()
+	return {"ok": true, "was_running": was}
+
+
+func _stop_game() -> void:
+	var was := running
+	running = false
+	_held = false
+	_grips.clear()
+	_show_hover(false)
+	if was:
+		set_process(false)
+		stopped.emit()
+
+
+func _status(_request: Dictionary) -> Dictionary:
+	if not _have_game:
+		return {"ok": true, "game": false, "in_world": _bridge != null, "running": running, "settings": settings.duplicate()}
+	var you: Dictionary = empires[0]
+	var worlds := []
+	for c in _colonies_of(0):
+		var pl: Dictionary = stars[c[0]]["planets"][c[1]]
+		worlds.append({"star": c[0], "planet": c[1], "name": pl["name"], "climate": pl["climate"], "slots": pl["slots"], "building": pl.get("building", {}), "yard": pl.get("yard", {})})
+	var my_ships := []
+	for ship in _ships_of(0):
+		my_ships.append({"id": ship["id"], "kind": ship["kind"], "name": ship["name"], "at": ship["at"], "at_name": stars[ship["at"]]["name"], "path": ship["path"], "doing": _ship_doing(ship)})
+	var rivals := []
+	for e in range(1, empires.size()):
+		rivals.append({"name": empires[e]["name"], "systems": _owned_stars(e).size(), "worlds": _colonies_of(e).size(), "met": _known(0, empires[e]["home"]) > 0})
+	return {"ok": true, "game": true, "running": running, "in_world": _bridge != null, "day": day, "date": _date(), "speed": speed, "seed": game_seed,
+		"size": size_name, "shape": shape, "stars": stars.size(), "empire": {"name": you["name"], "climate": you["climate"], "home": you["home"],
+		"resources": you["res"].duplicate(), "income": income_of(0), "systems": _owned_stars(0), "surveyed": _surveyed_count(0)},
+		"worlds": worlds, "ships": my_ships, "rivals": rivals, "selected": selected.duplicate(), "view": view, "view_star": view_star,
+		"news": log_lines.slice(maxi(0, log_lines.size() - 8)), "file": _save_path}
+
+
+func _speed_command(request: Dictionary) -> Dictionary:
+	var s = request.get("speed")
+	if typeof(s) == TYPE_STRING and s.is_valid_int():
+		s = int(s)
+	if typeof(s) not in [TYPE_INT, TYPE_FLOAT] or not int(s) in SPEEDS:
+		return {"ok": false, "error": "\"speed\" must be 0, 1, 2 or 4"}
+	if int(s) > 0:
+		_last_speed = int(s)
+	speed = int(s)
+	_sound("tick", 0.5)
+	_due(TOP)
+	return {"ok": true, "speed": speed}
+
+
+func _date() -> String:
+	var y := 2400 + day / YEAR
+	var m := (day % YEAR) / MONTH + 1
+	var d := day % MONTH + 1
+	return "%d.%02d.%02d" % [y, m, d]
+
+
+func _news(text: String, alert := false) -> void:
+	log_lines.append("%s  %s" % [_date(), text])
+	if log_lines.size() > MAX_LOG:
+		log_lines.pop_front()
+	if alert:
+		_sound("chime", 0.6)
+	_due(OUT)
+
+
+# --- A new galaxy -------------------------------------------------------------------
+
+func _new_command(request: Dictionary) -> Dictionary:
+	if _have_game and not request.get("replace", false):
+		return {"ok": false, "error": "a game exists: give replace true to start over (it's lost)"}
+	var s = request.get("seed", randi() % 1000000)
+	if typeof(s) == TYPE_STRING and s.is_valid_int():
+		s = int(s)
+	if typeof(s) not in [TYPE_INT, TYPE_FLOAT]:
+		return {"ok": false, "error": "\"seed\" must be a number"}
+	for key in ["size", "shape", "climate", "color"]:
+		if request.has(key):
+			var r := _set_command({key: request[key]})
+			if not r.get("ok", false):
+				return r
+	new_game(int(s), settings["size"], settings["shape"], settings["climate"], int(settings["color"]))
+	if _bridge != null:
+		_save_path = _game_path()
+		_save_game(true)
+		_rebuild_map()
+		_build_top()
+		_build_side()
+	if _panel_exists(PANEL):
+		_build_window()
+	return {"ok": true, "seed": game_seed, "stars": stars.size(), "empires": empires.size(), "home": empires[0]["home"]}
+
+
+# Makes the galaxy, the empires and their starting ships. The same seed and
+# choices always make the same galaxy.
+func new_game(new_seed: int, size_key: String, shape_key: String, climate: String, color: int) -> void:
+	game_seed = new_seed
+	size_name = size_key
+	shape = shape_key
+	day = 0
+	_day_t = 0.0
+	speed = 1
+	ships.clear()
+	log_lines.clear()
+	selected = {}
+	view = "galaxy"
+	view_star = -1
+	_next_ship = 1
+	stars = make_galaxy(new_seed, size_key, shape_key)
+	empires.clear()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = new_seed * 31 + 7
+	var homes := _pick_homes(rng, int(SIZES[size_key]["empires"]))
+	var colors := range(COLORS.size())
+	colors.erase(color)
+	var used_names := {}
+	for e in homes.size():
+		var c := color if e == 0 else int(colors[(e - 1 + rng.randi() % 3) % colors.size()])
+		colors.erase(c)
+		var kin: String = climate if e == 0 else HABITABLE[rng.randi() % HABITABLE.size()]
+		var name_now := ""
+		while name_now == "" or used_names.has(name_now):
+			name_now = "%s %s" % [_word(rng, 2), EMPIRE_WORDS[rng.randi() % EMPIRE_WORDS.size()]]
+		used_names[name_now] = true
+		var known := PackedByteArray()
+		known.resize(stars.size())
+		empires.append({"name": name_now, "color": COLORS[c], "climate": kin, "home": homes[e], "res": START_RES.duplicate(), "ai": e > 0, "known": known})
+		_make_home(e, homes[e], rng)
+	for e in empires.size():
+		_add_ship(e, "surveyor", empires[e]["home"])
+		_add_ship(e, "constructor", empires[e]["home"])
+	_have_game = true
+	_news("%s takes its first steps among the stars." % empires[0]["name"])
+
+
+func _word(rng: RandomNumberGenerator, parts: int) -> String:
+	var w := ""
+	for i in parts:
+		w += SYLLABLES[rng.randi() % SYLLABLES.size()]
+	return w.capitalize().replace(" ", "")
+
+
+func make_galaxy(new_seed: int, size_key: String, shape_key: String) -> Array:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = new_seed
+	var want: int = SIZES[size_key]["stars"]
+	var gap: float = SIZES[size_key]["gap"]
+	var pts: Array = []
+	var centers := []
+	for i in 4 + rng.randi() % 2:
+		centers.append(Vector2.from_angle(rng.randf() * TAU) * rng.randf_range(0.25, 0.7))
+	var tries := 0
+	while pts.size() < want:
+		tries += 1
+		if tries % 4000 == 0:
+			gap *= 0.92  # crowded: let them sit a little closer
+		var p := _shape_point(rng, shape_key, centers)
+		if p.length() > 1.0:
+			continue
+		var ok := true
+		for q in pts:
+			if p.distance_squared_to(q) < gap * gap:
+				ok = false
+				break
+		if ok:
+			pts.append(p)
+	var out := []
+	var names := {}
+	var total := 0
+	for k in STAR_KINDS:
+		total += int(STAR_KINDS[k]["w"])
+	for i in pts.size():
+		var roll := rng.randi() % total
+		var kind := "yellow"
+		for k in STAR_KINDS:
+			roll -= int(STAR_KINDS[k]["w"])
+			if roll < 0:
+				kind = k
+				break
+		var star_name := ""
+		while star_name == "" or names.has(star_name):
+			star_name = _word(rng, 2 + (1 if rng.randf() < 0.3 else 0))
+		names[star_name] = true
+		out.append({"name": star_name, "pos": pts[i], "kind": kind, "lanes": [], "owner": -1, "anomaly": rng.randf() < 0.125, "planets": []})
+		out[i]["planets"] = _make_planets(rng, out[i])
+	_make_lanes(out, rng)
+	return out
+
+
+func _shape_point(rng: RandomNumberGenerator, shape_key: String, centers: Array) -> Vector2:
+	match shape_key:
+		"spiral":
+			var arm := rng.randi() % 2
+			var r := sqrt(rng.randf()) * 0.95 + 0.05
+			var a := arm * PI + r * 3.6 + rng.randf_range(-0.35, 0.35) * (1.2 - r)
+			return Vector2.from_angle(a) * r + Vector2(rng.randf_range(-0.05, 0.05), rng.randf_range(-0.05, 0.05))
+		"ring":
+			return Vector2.from_angle(rng.randf() * TAU) * rng.randf_range(0.55, 1.0)
+		"cluster":
+			var c: Vector2 = centers[rng.randi() % centers.size()]
+			return c + Vector2.from_angle(rng.randf() * TAU) * sqrt(rng.randf()) * 0.38
+	return Vector2.from_angle(rng.randf() * TAU) * sqrt(rng.randf())
+
+
+func _make_planets(rng: RandomNumberGenerator, star: Dictionary) -> Array:
+	var info: Dictionary = STAR_KINDS[star["kind"]]
+	var count := rng.randi_range(info["planets"][0], info["planets"][1])
+	var out := []
+	var harsh: bool = star["kind"] in ["neutron", "hole"]
+	for i in count:
+		var band := float(i) / maxf(1.0, count - 1.0) if count > 1 else 0.5
+		var climate: String
+		if harsh:
+			climate = "barren"
+		elif band < 0.25:
+			climate = ["molten", "barren", "arid"][rng.randi() % 3]
+		elif band < 0.7:
+			climate = ["temperate", "ocean", "jungle", "arid", "barren", "ocean"][rng.randi() % 6]
+		else:
+			climate = ["frozen", "gas", "gas", "barren", "frozen"][rng.randi() % 5]
+		var size := rng.randi_range(4, 5) if climate == "gas" else rng.randi_range(1, 4)
+		var moons := rng.randi_range(0, 3) if climate == "gas" else (1 if rng.randf() < 0.3 else 0)
+		out.append(_planet("%s %s" % [star["name"], ROMAN[i]], climate, size, moons, rng.randf() * TAU))
+	return out
+
+
+func _planet(planet_name: String, climate: String, size: int, moons: int, phase: float) -> Dictionary:
+	var slots := []
+	slots.resize(size * 2 + moons * MOON_SLOTS)
+	slots.fill("")
+	return {"name": planet_name, "climate": climate, "size": size, "moons": moons, "phase": phase, "owner": -1, "slots": slots, "building": {}, "yard": {}}
+
+
+# Each star to its nearest few (no two lanes crossing), then the pieces joined.
+func _make_lanes(out: Array, rng: RandomNumberGenerator) -> void:
+	var n := out.size()
+	var edges := []
+	for i in n:
+		var near := []
+		for j in n:
+			if j != i:
+				near.append([out[i]["pos"].distance_to(out[j]["pos"]), j])
+		near.sort_custom(func(a, b): return a[0] < b[0])
+		var k := 2 + (1 if rng.randf() < 0.45 else 0)
+		for m in mini(k, near.size()):
+			if near[m][0] > MAX_LANE and m > 0:
+				break
+			_try_lane(out, edges, i, near[m][1], false)
+	# Join the pieces: the shortest lane between two pieces, again and again.
+	while true:
+		var part := _pieces(out)
+		var count := 0
+		for v in part:
+			count = maxi(count, v + 1)
+		if count <= 1:
+			break
+		var best := [INF, -1, -1]
+		for i in n:
+			for j in n:
+				if part[i] != part[j] and part[i] == 0:
+					var d: float = out[i]["pos"].distance_to(out[j]["pos"])
+					if d < best[0]:
+						best = [d, i, j]
+		_try_lane(out, edges, best[1], best[2], true)
+
+
+func _try_lane(out: Array, edges: Array, a: int, b: int, force: bool) -> void:
+	if a == b or out[a]["lanes"].has(b):
+		return
+	var pa: Vector2 = out[a]["pos"]
+	var pb: Vector2 = out[b]["pos"]
+	if not force:
+		for e in edges:
+			if e[0] in [a, b] or e[1] in [a, b]:
+				continue
+			if Geometry2D.segment_intersects_segment(pa, pb, out[e[0]]["pos"], out[e[1]]["pos"]) != null:
+				return
+	out[a]["lanes"].append(b)
+	out[b]["lanes"].append(a)
+	edges.append([a, b])
+
+
+func _pieces(out: Array) -> PackedInt32Array:
+	var part := PackedInt32Array()
+	part.resize(out.size())
+	part.fill(-1)
+	var next := 0
+	for s in out.size():
+		if part[s] >= 0:
+			continue
+		var todo := [s]
+		part[s] = next
+		while not todo.is_empty():
+			var at: int = todo.pop_back()
+			for o in out[at]["lanes"]:
+				if part[o] < 0:
+					part[o] = next
+					todo.append(o)
+		next += 1
+	return part
+
+
+# Home stars as far from each other as the galaxy allows.
+func _pick_homes(rng: RandomNumberGenerator, count: int) -> Array:
+	var homes := []
+	var good := []
+	for i in stars.size():
+		if not stars[i]["kind"] in ["neutron", "hole"]:
+			good.append(i)
+	homes.append(good[rng.randi() % good.size()])
+	while homes.size() < count:
+		var best := -1
+		var best_d := -1.0
+		for i in good:
+			if i in homes:
+				continue
+			var d := INF
+			for h in homes:
+				d = minf(d, stars[i]["pos"].distance_to(stars[h]["pos"]))
+			d *= rng.randf_range(0.9, 1.0)
+			if d > best_d:
+				best_d = d
+				best = i
+		homes.append(best)
+	return homes
+
+
+func _make_home(e: int, s: int, rng: RandomNumberGenerator) -> void:
+	var star: Dictionary = stars[s]
+	star["anomaly"] = false
+	var ps: Array = star["planets"]
+	while ps.size() < 3:
+		ps.append(_planet("", "barren", 2, 0, rng.randf() * TAU))
+	var home := 1 if ps.size() > 1 else 0
+	ps[home] = _planet("", empires[e]["climate"], 4, 1, rng.randf() * TAU)
+	for i in ps.size():
+		ps[i]["name"] = "%s %s" % [star["name"], ROMAN[i]]
+	var pl: Dictionary = ps[home]
+	pl["owner"] = e
+	pl["capital"] = true
+	for i in 4:
+		pl["slots"][i] = ["power", "mine", "farm", "foundry"][i]
+	star["owner"] = e
+	_see(e, s, 2)
+	for o in star["lanes"]:
+		_see(e, o, 1)
+
+
+# --- What each empire knows ---------------------------------------------------------
+
+func _known(e: int, s: int) -> int:
+	return int(empires[e]["known"][s])
+
+
+func _see(e: int, s: int, level: int) -> void:
+	var known: PackedByteArray = empires[e]["known"]
+	if known[s] < level:
+		known[s] = level
+		empires[e]["known"] = known
+		if e == 0:
+			_map_due = true
+
+
+func _surveyed_count(e: int) -> int:
+	return empires[e]["known"].count(2)
+
+
+var _map_due := false
+
+
+# --- Questions about the game ---------------------------------------------------------
+
+func habitability(e: int, planet: Dictionary) -> float:
+	var c: String = planet["climate"]
+	if not c in HABITABLE:
+		return 0.0
+	var kin: String = empires[e]["climate"]
+	if c == kin:
+		return 1.0
+	if KIN.get(kin, []).has(c):
+		return 0.6
+	return 0.2
+
+
+func _owned_stars(e: int) -> Array:
+	var out := []
+	for i in stars.size():
+		if stars[i]["owner"] == e:
+			out.append(i)
+	return out
+
+
+func _colonies_of(e: int) -> Array:
+	var out := []
+	for i in stars.size():
+		var ps: Array = stars[i]["planets"]
+		for p in ps.size():
+			if ps[p]["owner"] == e:
+				out.append([i, p])
+	return out
+
+
+func _ships_of(e: int) -> Array:
+	return ships.filter(func(s): return s["empire"] == e)
+
+
+func ship_by_id(id: int) -> Dictionary:
+	for s in ships:
+		if s["id"] == id:
+			return s
+	return {}
+
+
+func _used_slots(pl: Dictionary) -> int:
+	return pl["slots"].filter(func(x): return x != "").size()
+
+
+func _idle_ship(e: int, kind: String, near: int) -> Dictionary:
+	var best := {}
+	var best_d := INF
+	for s in ships:
+		if s["empire"] == e and s["kind"] == kind and s["path"].is_empty() and s["task"] == "":
+			var d: float = stars[s["at"]]["pos"].distance_to(stars[near]["pos"])
+			if d < best_d:
+				best_d = d
+				best = s
+	return best
+
+
+func _ship_doing(ship: Dictionary) -> String:
+	var goal: int = ship["path"][-1] if not ship["path"].is_empty() else ship["at"]
+	var t: String = ship["task"]
+	match t:
+		"survey":
+			return "surveying %s" % stars[ship["star"]]["name"] if ship["path"].is_empty() else "to survey %s" % stars[goal]["name"]
+		"outpost":
+			return "building an outpost (%dd)" % int(ceil(ship["left"])) if ship["path"].is_empty() else "to build an outpost at %s" % stars[goal]["name"]
+		"settle":
+			var pname: String = stars[ship["star"]]["planets"][ship["planet"]]["name"]
+			return "settling %s (%dd)" % [pname, int(ceil(ship["left"]))] if ship["path"].is_empty() else "to settle %s" % pname
+	if not ship["path"].is_empty():
+		return "flying to %s" % stars[goal]["name"]
+	return "idle"
+
+
+func _can_outpost(e: int, s: int) -> String:
+	if stars[s]["owner"] >= 0:
+		return "that system is already claimed"
+	if _known(e, s) < 2:
+		return "survey it first"
+	var next_to := false
+	for o in stars[s]["lanes"]:
+		if stars[o]["owner"] == e:
+			next_to = true
+	if not next_to:
+		return "it must be next to one of your systems"
+	return ""
+
+
+func _can_settle(e: int, s: int, p: int) -> String:
+	if p < 0 or p >= stars[s]["planets"].size():
+		return "no such planet"
+	var pl: Dictionary = stars[s]["planets"][p]
+	if stars[s]["owner"] != e:
+		return "the system must be yours (build an outpost first)"
+	if pl["owner"] >= 0:
+		return "someone lives there already"
+	if habitability(e, pl) < SETTLE_MIN:
+		return "your people can't live on a %s world" % CLIMATE_LABELS[pl["climate"]].to_lower()
+	return ""
+
+
+func _afford(e: int, cost: Dictionary) -> bool:
+	for r in cost:
+		if float(empires[e]["res"][r]) < float(cost[r]):
+			return false
+	return true
+
+
+func _pay(e: int, cost: Dictionary) -> void:
+	for r in cost:
+		empires[e]["res"][r] = float(empires[e]["res"][r]) - float(cost[r])
+
+
+func planet_yield(s: int, p: int) -> Dictionary:
+	var pl: Dictionary = stars[s]["planets"][p]
+	var out := {}
+	for r in RES:
+		out[r] = 0.0
+	if pl["owner"] < 0:
+		return out
+	var base: Dictionary = CAPITAL_YIELD if pl.get("capital", false) else COLONY_YIELD
+	for r in base:
+		out[r] += float(base[r])
+	var mods: Dictionary = CLIMATE_YIELDS.get(pl["climate"], {})
+	for slot in pl["slots"]:
+		if slot == "":
+			continue
+		var makes: Dictionary = DISTRICTS[slot]["makes"]
+		for r in makes:
+			var v := float(makes[r])
+			out[r] += v * float(mods.get(slot, 1.0)) if v > 0.0 else v
+	return out
+
+
+func income_of(e: int) -> Dictionary:
+	var out := {}
+	for r in RES:
+		out[r] = 0.0
+	for c in _colonies_of(e):
+		var y := planet_yield(c[0], c[1])
+		for r in y:
+			out[r] += y[r]
+	for s in _owned_stars(e):
+		for r in OUTPOST_YIELD:
+			out[r] += float(OUTPOST_YIELD[r])
+	var n := _ships_of(e).size()
+	for r in SHIP_UPKEEP:
+		out[r] -= float(SHIP_UPKEEP[r]) * n
+	return out
+
+
+# --- Orders -----------------------------------------------------------------------------
+
+func _order_command(request: Dictionary) -> Dictionary:
+	var ship := ship_by_id(int(request.get("ship", -1)))
+	if ship.is_empty():
+		return {"ok": false, "error": "no ship with that id"}
+	if ship["empire"] != 0:
+		return {"ok": false, "error": "that ship isn't yours"}
+	var act: String = request.get("act", "move")
+	var problem := order(ship, act, int(request.get("star", -1)), int(request.get("planet", -1)))
+	if not problem.is_empty():
+		_sound("deny", 0.5)
+		return {"ok": false, "error": problem}
+	_sound("order", 0.5)
+	_due(SEL)
+	_due(OUT)
+	return {"ok": true, "ship": ship["id"], "doing": _ship_doing(ship), "path": ship["path"]}
+
+
+# Gives a ship an order: "" or why it can't.
+func order(ship: Dictionary, act: String, s: int, p := -1) -> String:
+	var e: int = ship["empire"]
+	if act == "stop":
+		ship["path"] = []
+		ship["task"] = ""
+		ship["prog"] = 0.0
+		return ""
+	if s < 0 or s >= stars.size():
+		return "\"star\" must be a star number (0 to %d)" % (stars.size() - 1)
+	match act:
+		"move":
+			pass
+		"survey":
+			if ship["kind"] != "surveyor":
+				return "only surveyors survey"
+			if _known(e, s) == 2:
+				return "already surveyed"
+		"outpost":
+			if ship["kind"] != "constructor":
+				return "only constructors build outposts"
+			var why := _can_outpost(e, s)
+			if not why.is_empty():
+				return why
+		"settle":
+			if ship["kind"] != "colony":
+				return "only colony ships settle"
+			var why := _can_settle(e, s, p)
+			if not why.is_empty():
+				return why
+		_:
+			return "\"act\" must be move, survey, outpost, settle or stop"
+	var path := find_path(ship["at"], s)
+	if path.is_empty() and ship["at"] != s:
+		return "no lanes lead there"
+	ship["path"] = path
+	ship["prog"] = 0.0
+	ship["task"] = "" if act == "move" else act
+	ship["star"] = s
+	ship["planet"] = p
+	ship["left"] = 0.0
+	if ship["kind"] == "surveyor" and act == "move" and _known(e, s) < 2:
+		ship["task"] = "survey"  # a surveyor sent somewhere new surveys it
+	if path.is_empty():
+		_arrive(ship)
+	return ""
+
+
+# The stars to fly through (not counting where it is), shortest by distance.
+func find_path(from: int, to: int) -> Array:
+	if from == to:
+		return []
+	var dist := {from: 0.0}
+	var prev := {}
+	var open := [from]
+	while not open.is_empty():
+		var best := 0
+		for i in open.size():
+			if dist[open[i]] < dist[open[best]]:
+				best = i
+		var at: int = open[best]
+		open.remove_at(best)
+		if at == to:
+			break
+		for o in stars[at]["lanes"]:
+			var d: float = dist[at] + stars[at]["pos"].distance_to(stars[o]["pos"])
+			if d < dist.get(o, INF):
+				dist[o] = d
+				prev[o] = at
+				if not o in open:
+					open.append(o)
+	if not prev.has(to):
+		return []
+	var path := [to]
+	while prev[path[0]] != from:
+		path.push_front(prev[path[0]])
+	return path
+
+
+func _add_ship(e: int, kind: String, s: int) -> Dictionary:
+	var count := ships.filter(func(x): return x["empire"] == e and x["kind"] == kind).size()
+	var ship := {"id": _next_ship, "kind": kind, "empire": e, "name": "%s %d" % [SHIPS[kind]["name"].get_slice(" ", 0), count + 1], "at": s, "path": [], "prog": 0.0,
+		"task": "", "left": 0.0, "star": s, "planet": -1}
+	_next_ship += 1
+	ships.append(ship)
+	_see(e, s, 1)
+	_map_due = true
+	return ship
+
+
+func _build_command(request: Dictionary) -> Dictionary:
+	var s := int(request.get("star", -1))
+	var p := int(request.get("planet", -1))
+	if s < 0 or s >= stars.size() or p < 0 or p >= stars[s]["planets"].size():
+		return {"ok": false, "error": "give star and planet of one of your worlds"}
+	var problem: String
+	if request.has("ship"):
+		problem = build_ship(0, s, p, String(request["ship"]))
+	elif request.has("slot"):
+		problem = build_district(0, s, p, int(request["slot"]), String(request.get("district", "")))
+	else:
+		problem = "give ship (surveyor, constructor, colony) or slot with district"
+	if not problem.is_empty():
+		_sound("deny", 0.5)
+		return {"ok": false, "error": problem}
+	_pick_slot = -1
+	_sound("order", 0.5)
+	_due(CARD)
+	_due(TOP)
+	return {"ok": true, "planet": stars[s]["planets"][p]["name"]}
+
+
+func build_ship(e: int, s: int, p: int, kind: String) -> String:
+	var pl: Dictionary = stars[s]["planets"][p]
+	if pl["owner"] != e:
+		return "that world isn't yours"
+	if not SHIPS.has(kind):
+		return "\"ship\" must be surveyor, constructor or colony"
+	if not pl.get("yard", {}).is_empty():
+		return "the shipyard is busy"
+	if not _afford(e, SHIPS[kind]["cost"]):
+		return "not enough: a %s costs %s" % [SHIPS[kind]["name"], _cost_text(SHIPS[kind]["cost"])]
+	_pay(e, SHIPS[kind]["cost"])
+	pl["yard"] = {"kind": kind, "left": float(SHIPS[kind]["days"])}
+	return ""
+
+
+func build_district(e: int, s: int, p: int, slot: int, kind: String) -> String:
+	var pl: Dictionary = stars[s]["planets"][p]
+	if pl["owner"] != e:
+		return "that world isn't yours"
+	if not DISTRICTS.has(kind):
+		return "\"district\" must be one of %s" % ", ".join(DISTRICT_ORDER)
+	if slot < 0 or slot >= pl["slots"].size() or pl["slots"][slot] != "":
+		return "that slot isn't free"
+	if not pl.get("building", {}).is_empty():
+		return "this world is already building"
+	if not _afford(e, DISTRICT_COST):
+		return "not enough: a district costs %s" % _cost_text(DISTRICT_COST)
+	_pay(e, DISTRICT_COST)
+	pl["building"] = {"slot": slot, "kind": kind, "left": float(DISTRICT_DAYS)}
+	return ""
+
+
+func _select_command(request: Dictionary) -> Dictionary:
+	if request.has("ship"):
+		var ship := ship_by_id(int(request["ship"]))
+		if ship.is_empty():
+			return {"ok": false, "error": "no ship with that id"}
+		select({"ship": ship["id"]})
+	elif request.has("star"):
+		var s := int(request["star"])
+		if s < 0 or s >= stars.size():
+			return {"ok": false, "error": "\"star\" must be 0 to %d" % (stars.size() - 1)}
+		if request.has("planet"):
+			var p := int(request["planet"])
+			if _known(0, s) < 2 or p < 0 or p >= stars[s]["planets"].size():
+				return {"ok": false, "error": "no such planet known there"}
+			if view != "system" or view_star != s:
+				set_view("system", s)
+			select({"star": s, "planet": p})
+		else:
+			select({"star": s})
+	else:
+		select({})
+	return {"ok": true, "selected": selected.duplicate()}
+
+
+func select(what: Dictionary) -> void:
+	selected = what
+	_sound("tick", 0.4)
+	_due(SEL)
+	_due(OUT)
+	if what.has("planet"):
+		_show_card()
+	_place_pick_ring()
+
+
+func _view_command(request: Dictionary) -> Dictionary:
+	var v: String = request.get("view", "galaxy")
+	if v == "system":
+		var s := int(request.get("star", selected.get("star", -1)))
+		if s < 0 or s >= stars.size():
+			return {"ok": false, "error": "give the star to open"}
+		if _known(0, s) == 0:
+			return {"ok": false, "error": "that star is uncharted"}
+		set_view("system", s)
+	elif v == "galaxy":
+		set_view("galaxy", -1)
+	else:
+		return {"ok": false, "error": "\"view\" must be galaxy or system"}
+	return {"ok": true, "view": view, "star": view_star}
+
+
+func set_view(v: String, s: int) -> void:
+	view = v
+	view_star = s
+	_zoom = 1.0
+	_turn = 0.0
+	_pan = Vector2.ZERO
+	if v == "galaxy" and s < 0 and selected.has("planet"):
+		selected = {"star": selected["star"]}
+		_hide(CARD)
+	_sound("tick", 0.4)
+	_rebuild_map()
+	_due(SEL)
+
+
+func _star_command(request: Dictionary) -> Dictionary:
+	var s := int(request.get("star", -1))
+	if s < 0 or s >= stars.size():
+		return {"ok": false, "error": "\"star\" must be 0 to %d" % (stars.size() - 1)}
+	var star: Dictionary = stars[s]
+	var known := _known(0, s)
+	var out := {"ok": true, "star": s, "known": ["uncharted", "seen", "surveyed"][known], "lanes": star["lanes"]}
+	if known > 0:
+		out.merge({"name": star["name"], "kind": star["kind"], "owner": empires[star["owner"]]["name"] if star["owner"] >= 0 else ""})
+	if known == 2:
+		var ps := []
+		for pl in star["planets"]:
+			ps.append({"name": pl["name"], "climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "habitability": habitability(0, pl),
+				"owner": empires[pl["owner"]]["name"] if pl["owner"] >= 0 else ""})
+		out["planets"] = ps
+		out["anomaly"] = star["anomaly"]
+	return out
+
+
+# --- Time ---------------------------------------------------------------------------------
+
+# Runs the game n days on (the clock, tests and the agent).
+func advance_days(n: int) -> void:
+	for i in n:
+		_day()
+
+
+func _day() -> void:
+	day += 1
+	for ship in ships.duplicate():
+		_fly(ship)
+	for e in empires.size():
+		for c in _colonies_of(e):
+			_work_planet(e, c[0], c[1])
+	if day % MONTH == 0:
+		_month()
+	if day % YEAR == 0:
+		_save_game()
+
+
+func _fly(ship: Dictionary) -> void:
+	if not ship["path"].is_empty():
+		var from: Vector2 = stars[ship["at"]]["pos"]
+		var to: Vector2 = stars[ship["path"][0]]["pos"]
+		ship["prog"] += float(SHIPS[ship["kind"]]["speed"])
+		if ship["prog"] >= from.distance_to(to):
+			ship["prog"] = 0.0
+			ship["at"] = ship["path"].pop_front()
+			var e: int = ship["empire"]
+			_see(e, ship["at"], 1)
+			for o in stars[ship["at"]]["lanes"]:
+				_see(e, o, 1)
+			if ship["path"].is_empty():
+				_arrive(ship)
+		_map_due = true
+		return
+	if ship["task"] == "":
+		return
+	ship["left"] -= 1.0
+	if ship["left"] > 0.0:
+		return
+	var e: int = ship["empire"]
+	var s: int = ship["at"]
+	match ship["task"]:
+		"survey":
+			_see(e, s, 2)
+			ship["task"] = ""
+			if e == 0:
+				_news("%s surveyed %s." % [ship["name"], stars[s]["name"]])
+				if stars[s]["anomaly"]:
+					_news("Odd readings at %s, worth a closer look one day." % stars[s]["name"], true)
+		"outpost":
+			ship["task"] = ""
+			if not _can_outpost(e, s).is_empty():
+				if e == 0:
+					_news("The outpost at %s couldn't be finished." % stars[s]["name"])
+				return
+			stars[s]["owner"] = e
+			_see(e, s, 2)
+			for o in stars[s]["lanes"]:
+				_see(e, o, 1)
+			ships.erase(ship)
+			_map_due = true
+			system_claimed.emit(s, e)
+			if e == 0:
+				_news("Outpost raised: %s is ours." % stars[s]["name"], true)
+		"settle":
+			var p: int = ship["planet"]
+			ship["task"] = ""
+			if not _can_settle(e, s, p).is_empty():
+				if e == 0:
+					_news("%s couldn't settle there." % ship["name"])
+				return
+			var pl: Dictionary = stars[s]["planets"][p]
+			pl["owner"] = e
+			ships.erase(ship)
+			_map_due = true
+			colony_founded.emit(s, p, e)
+			if e == 0:
+				_news("A colony is founded on %s." % pl["name"], true)
+	if selected.get("ship", -1) == ship["id"] and not ship in ships:
+		selected = {"star": s}
+	_due(SEL)
+	_due(OUT)
+
+
+func _arrive(ship: Dictionary) -> void:
+	var s: int = ship["at"]
+	match ship["task"]:
+		"survey":
+			if _known(ship["empire"], s) == 2:
+				ship["task"] = ""
+			else:
+				ship["left"] = float(SURVEY_DAYS)
+		"outpost":
+			var why := _can_outpost(ship["empire"], s)
+			if not why.is_empty() or not _afford(ship["empire"], OUTPOST_COST):
+				if ship["empire"] == 0:
+					_news("%s can't build at %s: %s." % [ship["name"], stars[s]["name"], why if not why.is_empty() else "not enough alloy (40)"])
+				ship["task"] = ""
+			else:
+				_pay(ship["empire"], OUTPOST_COST)
+				ship["left"] = float(OUTPOST_DAYS)
+		"settle":
+			ship["left"] = float(SETTLE_DAYS)
+	ship_arrived.emit(ship["id"], s)
+	if ship["empire"] == 0:
+		_sound("arrive", 0.4)
+	_due(SEL)
+	_due(OUT)
+
+
+func _work_planet(e: int, s: int, p: int) -> void:
+	var pl: Dictionary = stars[s]["planets"][p]
+	var b: Dictionary = pl.get("building", {})
+	if not b.is_empty():
+		b["left"] -= 1.0
+		if b["left"] <= 0.0:
+			pl["slots"][b["slot"]] = b["kind"]
+			pl["building"] = {}
+			if e == 0:
+				_news("%s district finished on %s." % [DISTRICTS[b["kind"]]["name"], pl["name"]])
+				_due(TOP)
+		if e == 0 and selected.get("planet", -1) == p and selected.get("star", -1) == s:
+			_due(CARD)
+	var y: Dictionary = pl.get("yard", {})
+	if not y.is_empty():
+		y["left"] -= 1.0
+		if y["left"] <= 0.0:
+			pl["yard"] = {}
+			var ship := _add_ship(e, y["kind"], s)
+			if e == 0:
+				_news("%s launched at %s." % [ship["name"], pl["name"]], true)
+		if e == 0 and selected.get("planet", -1) == p and selected.get("star", -1) == s:
+			_due(CARD)
+
+
+func _month() -> void:
+	for e in empires.size():
+		var inc := income_of(e)
+		for r in RES:
+			empires[e]["res"][r] = maxf(0.0, float(empires[e]["res"][r]) + float(inc[r]))
+		if empires[e]["ai"]:
+			_think(e)
+	_due(TOP)
+	month_passed.emit(day)
+
+
+# The rivals, for now: build what they need and spread out.
+func _think(e: int) -> void:
+	var home: int = empires[e]["home"]
+	var cap := -1
+	for p in stars[home]["planets"].size():
+		if stars[home]["planets"][p]["owner"] == e:
+			cap = p
+	var mine := _ships_of(e)
+	var have := {}
+	for ship in mine:
+		have[ship["kind"]] = have.get(ship["kind"], 0) + 1
+	# Constructors claim the nearest free system next to theirs.
+	for ship in mine:
+		if ship["path"].is_empty() and ship["task"] == "":
+			if ship["kind"] == "constructor":
+				var target := _ai_claim_target(e, ship["at"])
+				if target >= 0:
+					_see(e, target, 2)  # they chart as they go
+					order(ship, "outpost", target)
+			elif ship["kind"] == "colony":
+				var best := _ai_settle_target(e)
+				if not best.is_empty():
+					order(ship, "settle", best[0], best[1])
+			elif ship["kind"] == "surveyor":
+				var far := _ai_survey_target(e, ship["at"])
+				if far >= 0:
+					order(ship, "survey", far)
+	if cap >= 0:
+		var pl: Dictionary = stars[home]["planets"][cap]
+		if pl.get("yard", {}).is_empty():
+			if have.get("constructor", 0) == 0 and _owned_stars(e).size() < 14:
+				build_ship(e, home, cap, "constructor")
+			elif have.get("colony", 0) == 0 and not _ai_settle_target(e).is_empty():
+				build_ship(e, home, cap, "colony")
+	for c in _colonies_of(e):
+		var pl: Dictionary = stars[c[0]]["planets"][c[1]]
+		if pl.get("building", {}).is_empty() and float(empires[e]["res"]["ore"]) >= 80.0:
+			var free: int = pl["slots"].find("")
+			if free >= 0:
+				build_district(e, c[0], c[1], free, DISTRICT_ORDER[(day / MONTH + c[0]) % DISTRICT_ORDER.size()])
+
+
+func _ai_claim_target(e: int, near: int) -> int:
+	var best := -1
+	var best_d := INF
+	for s in _owned_stars(e):
+		for o in stars[s]["lanes"]:
+			if stars[o]["owner"] < 0 and not _claimed_soon(o):
+				var d: float = stars[o]["pos"].distance_to(stars[near]["pos"])
+				if d < best_d:
+					best_d = d
+					best = o
+	return best
+
+
+func _claimed_soon(s: int) -> bool:
+	for ship in ships:
+		if ship["task"] == "outpost" and ship["star"] == s:
+			return true
+	return false
+
+
+func _ai_settle_target(e: int) -> Array:
+	var best := []
+	var best_h := 0.0
+	for s in _owned_stars(e):
+		for p in stars[s]["planets"].size():
+			var pl: Dictionary = stars[s]["planets"][p]
+			if pl["owner"] < 0 and habitability(e, pl) >= 0.6 and habitability(e, pl) > best_h:
+				var taken := false
+				for ship in ships:
+					if ship["task"] == "settle" and ship["star"] == s and ship["planet"] == p:
+						taken = true
+				if not taken:
+					best_h = habitability(e, pl)
+					best = [s, p]
+	return best
+
+
+func _ai_survey_target(e: int, near: int) -> int:
+	var best := -1
+	var best_d := INF
+	for s in stars.size():
+		if _known(e, s) == 1:
+			var d: float = stars[s]["pos"].distance_to(stars[near]["pos"])
+			if d < best_d:
+				best_d = d
+				best = s
+	return best
+
+
+# --- The bridge and the holo table ----------------------------------------------------------
+
+func _stage_on() -> void:
+	if _bridge != null:
+		return
+	var scene := ctx["world"].get_parent() as Node if ctx.get("world") else null
+	if scene:
+		var env := scene.get_node_or_null("WorldEnvironment") as WorldEnvironment
+		if env:
+			_swapped["environment"] = [env, env.environment]
+			var dark := Environment.new()
+			dark.background_mode = Environment.BG_COLOR
+			dark.background_color = Color(0.01, 0.012, 0.03)
+			dark.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+			dark.ambient_light_color = Color(0.35, 0.4, 0.55)
+			env.environment = dark
+		var ground := scene.get_node_or_null("Floor") as Node3D
+		if ground:
+			_swapped["floor"] = [ground, ground.visible]
+			ground.visible = false
+	_bridge = Node3D.new()
+	_bridge.name = "soular_bridge"
+	add_child(_bridge)
+	_place_bridge()
+	_make_room()
+	_make_sounds()
+	_start_drone()
+	# The game kept in this world's folder; a game made before coming here moves in.
+	var path := _game_path()
+	if not path.is_empty() and FileAccess.file_exists(path):
+		_load_game()
+	elif _have_game:
+		_save_path = path
+		_save_game()
+	_rebuild_map()
+	if _have_game:
+		_build_top()
+		_run({"cmd": "ui_show", "id_panel": TOP, "visible": true})
+
+
+func _stage_off() -> void:
+	if _swapped.has("environment") and is_instance_valid(_swapped["environment"][0]):
+		_swapped["environment"][0].environment = _swapped["environment"][1]
+	if _swapped.has("floor") and is_instance_valid(_swapped["floor"][0]):
+		_swapped["floor"][0].visible = _swapped["floor"][1]
+	_swapped.clear()
+	if _drone >= 0 and _audio and is_instance_valid(_audio):
+		_audio.call("stop", _drone, 0.3)
+	_drone = -1
+	if _bridge != null and is_instance_valid(_bridge):
+		_bridge.get_parent().remove_child(_bridge)
+		_bridge.queue_free()
+	_bridge = null
+	_holo = null
+	_galaxy_node = null
+	_system_node = null
+	_star_mm = null
+	_hex_mm = null
+	_ship_mm = null
+	_lanes_mesh = null
+	_hover_ring = null
+	_pick_ring = null
+	_hover_label = null
+	_planet_nodes.clear()
+	_sys_ships.clear()
+	_hover = {}
+	set_process(false)
+
+
+# The table goes in front of you, its foot on the floor.
+func _place_bridge() -> void:
+	var cam := ctx.get("camera") as Node3D
+	var head := Vector3.ZERO
+	var floor_y := 0.0
+	var fwd := Vector3.FORWARD
+	if cam != null and is_instance_valid(cam) and cam.is_inside_tree():
+		head = cam.global_position
+		var origin := cam.get_parent() as Node3D
+		if origin:
+			floor_y = origin.global_position.y
+		fwd = -cam.global_transform.basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized() if fwd.length() > 0.01 else Vector3.FORWARD
+	var at := Vector3(head.x, floor_y, head.z) + fwd * TABLE_AHEAD
+	# The bridge's +Z points back at you, so (0, h, TABLE_AHEAD) is where you stand.
+	_bridge.global_transform = Transform3D(Basis.looking_at(fwd, Vector3.UP), at)
+
+
+func _mat(color: Color, emit := 0.0) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	if emit > 0.0:
+		m.emission_enabled = true
+		m.emission = color
+		m.emission_energy_multiplier = emit
+	return m
+
+
+func _make_room() -> void:
+	# The floor: a dark disc with faint rings.
+	var floor_disc := MeshInstance3D.new()
+	var fd := CylinderMesh.new()
+	fd.top_radius = 7.0
+	fd.bottom_radius = 7.0
+	fd.height = 0.02
+	fd.radial_segments = 48
+	floor_disc.mesh = fd
+	floor_disc.position = Vector3(0, -0.01, 0)
+	floor_disc.material_override = _mat(Color(0.03, 0.035, 0.06))
+	_bridge.add_child(floor_disc)
+	for r in [2.2, 4.0, 6.0]:
+		var ring := MeshInstance3D.new()
+		var t := TorusMesh.new()
+		t.inner_radius = r - 0.015
+		t.outer_radius = r
+		t.rings = 64
+		t.ring_segments = 4
+		ring.mesh = t
+		ring.position = Vector3(0, 0.002, 0)
+		ring.scale = Vector3(1, 0.05, 1)
+		var rm := StandardMaterial3D.new()
+		rm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		rm.albedo_color = Color(0.12, 0.22, 0.4)
+		ring.material_override = rm
+		_bridge.add_child(ring)
+	# The table: a dark drum with a glowing rim.
+	var table := MeshInstance3D.new()
+	var tm := CylinderMesh.new()
+	tm.top_radius = TABLE_R
+	tm.bottom_radius = TABLE_R * 0.7
+	tm.height = TABLE_H
+	tm.radial_segments = 40
+	table.mesh = tm
+	table.position = Vector3(0, TABLE_H / 2.0, 0)
+	table.material_override = _mat(Color(0.08, 0.09, 0.12))
+	_bridge.add_child(table)
+	var rim := MeshInstance3D.new()
+	var rmesh := TorusMesh.new()
+	rmesh.inner_radius = TABLE_R - 0.02
+	rmesh.outer_radius = TABLE_R + 0.01
+	rmesh.rings = 64
+	rmesh.ring_segments = 6
+	rim.mesh = rmesh
+	rim.position = Vector3(0, TABLE_H, 0)
+	var rim_mat := StandardMaterial3D.new()
+	rim_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rim_mat.albedo_color = Color(0.3, 0.75, 1.0)
+	rim.material_override = rim_mat
+	_bridge.add_child(rim)
+	var glass := MeshInstance3D.new()
+	var gm := CylinderMesh.new()
+	gm.top_radius = TABLE_R - 0.02
+	gm.bottom_radius = TABLE_R - 0.02
+	gm.height = 0.004
+	gm.radial_segments = 40
+	glass.mesh = gm
+	glass.position = Vector3(0, TABLE_H + 0.003, 0)
+	var glm := StandardMaterial3D.new()
+	glm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	glm.albedo_color = Color(0.04, 0.1, 0.18)
+	glass.material_override = glm
+	_bridge.add_child(glass)
+	# Far stars all round the room.
+	var sky := MultiMeshInstance3D.new()
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	var dot := SphereMesh.new()
+	dot.radius = 0.06
+	dot.height = 0.12
+	dot.radial_segments = 6
+	dot.rings = 3
+	mm.mesh = dot
+	mm.instance_count = 400
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 99
+	for i in 400:
+		var d := Vector3(rng.randf_range(-1, 1), rng.randf_range(-0.2, 1), rng.randf_range(-1, 1)).normalized()
+		mm.set_instance_transform(i, Transform3D(Basis().scaled(Vector3.ONE * rng.randf_range(0.4, 1.4)), d * 40.0))
+	sky.multimesh = mm
+	var sm := StandardMaterial3D.new()
+	sm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	sm.albedo_color = Color(0.75, 0.8, 1.0)
+	sky.material_override = sm
+	_bridge.add_child(sky)
+	# The map's holder over the table.
+	_holo = Node3D.new()
+	_holo.name = "holo"
+	_holo.position = Vector3(0, TABLE_H + HOLO_Y, 0)
+	_bridge.add_child(_holo)
+	_holo_mat = ShaderMaterial.new()
+	var sh := Shader.new()
+	sh.code = HOLO_SHADER
+	_holo_mat.shader = sh
+
+
+func _holo_material(glow := 1.0) -> ShaderMaterial:
+	var m := _holo_mat.duplicate() as ShaderMaterial
+	m.set_shader_parameter("glow", glow)
+	m.set_shader_parameter("radius", CLIP_R)
+	m.set_shader_parameter("center", _bridge.global_position)
+	return m
+
+
+func _star_local(s: int) -> Vector3:
+	var p: Vector2 = stars[s]["pos"]
+	return Vector3(p.x * HOLO_R, 0.0, p.y * HOLO_R)
+
+
+func _rebuild_map() -> void:
+	if _bridge == null or _holo == null:
+		return
+	for c in _holo.get_children():
+		_holo.remove_child(c)
+		c.queue_free()
+	_galaxy_node = null
+	_system_node = null
+	_star_mm = null
+	_hex_mm = null
+	_ship_mm = null
+	_lanes_mesh = null
+	_planet_nodes.clear()
+	_sys_ships.clear()
+	_hover = {}
+	_hover_ring = _ring_node(Color(1, 1, 1, 0.9), 0.022)
+	_pick_ring = _ring_node(Color(1.0, 0.85, 0.3, 1.0), 0.028)
+	_hover_label = Label3D.new()
+	_hover_label.pixel_size = 0.0008
+	_hover_label.font_size = 32
+	_hover_label.outline_size = 8
+	_hover_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	_hover_label.no_depth_test = true
+	_hover_label.visible = false
+	_holo.add_child(_hover_label)
+	if not _have_game:
+		return
+	if view == "system" and view_star >= 0:
+		_make_system()
+	else:
+		_make_galaxy()
+	_apply_view_transform()
+	_place_pick_ring()
+	_map_due = false
+
+
+func _ring_node(color: Color, r: float) -> MeshInstance3D:
+	var ring := MeshInstance3D.new()
+	var t := TorusMesh.new()
+	t.inner_radius = r * 0.82
+	t.outer_radius = r
+	t.rings = 24
+	t.ring_segments = 4
+	ring.mesh = t
+	ring.scale = Vector3(1, 0.1, 1)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = color
+	m.no_depth_test = true
+	ring.material_override = m
+	ring.visible = false
+	_holo.add_child(ring)
+	return ring
+
+
+func _make_galaxy() -> void:
+	_galaxy_node = Node3D.new()
+	_galaxy_node.name = "galaxy"
+	_holo.add_child(_galaxy_node)
+	# Stars
+	_star_mm = MultiMeshInstance3D.new()
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	var ball := SphereMesh.new()
+	ball.radius = 1.0
+	ball.height = 2.0
+	ball.radial_segments = 10
+	ball.rings = 5
+	mm.mesh = ball
+	mm.instance_count = stars.size()
+	_star_mm.multimesh = mm
+	_star_mm.material_override = _holo_material(1.4)
+	_galaxy_node.add_child(_star_mm)
+	# Territory: a hex under each claimed star
+	_hex_mm = MultiMeshInstance3D.new()
+	var hm := MultiMesh.new()
+	hm.transform_format = MultiMesh.TRANSFORM_3D
+	hm.use_colors = true
+	var hex := CylinderMesh.new()
+	hex.top_radius = 1.0
+	hex.bottom_radius = 1.0
+	hex.height = 0.02
+	hex.radial_segments = 6
+	hex.rings = 1
+	hm.mesh = hex
+	hm.instance_count = stars.size()
+	_hex_mm.multimesh = hm
+	_hex_mm.material_override = _holo_material(0.5)
+	_galaxy_node.add_child(_hex_mm)
+	# Lanes
+	_lanes_mesh = MeshInstance3D.new()
+	_lanes_mesh.material_override = _holo_material(1.0)
+	_galaxy_node.add_child(_lanes_mesh)
+	# Ships
+	_ship_mm = MultiMeshInstance3D.new()
+	var sm := MultiMesh.new()
+	sm.transform_format = MultiMesh.TRANSFORM_3D
+	sm.use_colors = true
+	var cone := CylinderMesh.new()
+	cone.top_radius = 0.0
+	cone.bottom_radius = 0.006
+	cone.height = 0.018
+	cone.radial_segments = 6
+	cone.rings = 1
+	sm.mesh = cone
+	sm.instance_count = 0
+	_ship_mm.multimesh = sm
+	_ship_mm.material_override = _holo_material(1.3)
+	_galaxy_node.add_child(_ship_mm)
+	_refresh_galaxy()
+
+
+# Colours, territory and lanes from what you know now.
+func _refresh_galaxy() -> void:
+	if _star_mm == null:
+		return
+	var mm := _star_mm.multimesh
+	var hm := _hex_mm.multimesh
+	for s in stars.size():
+		var k := _known(0, s)
+		var info: Dictionary = STAR_KINDS[stars[s]["kind"]]
+		var col: Color = info["color"]
+		var size: float = STAR_SIZE * float(info["r"])
+		if k == 0:
+			col = Color(0.12, 0.14, 0.2)
+			size *= 0.75
+		elif k == 1:
+			col = col.darkened(0.35)
+		mm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3.ONE * size), _star_local(s)))
+		mm.set_instance_color(s, col)
+		var owner: int = stars[s]["owner"]
+		if owner >= 0 and k > 0:
+			var hc: Color = empires[owner]["color"]
+			hc.a = 1.0
+			hm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3(0.055, 1, 0.055)), _star_local(s) + Vector3(0, -0.015, 0)))
+			hm.set_instance_color(s, hc * 0.6)
+		else:
+			hm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3.ZERO), Vector3.ZERO))
+	var pts := PackedVector3Array()
+	var cols := PackedColorArray()
+	for a in stars.size():
+		for b in stars[a]["lanes"]:
+			if b < a:
+				continue
+			var ka := _known(0, a)
+			var kb := _known(0, b)
+			if ka == 0 and kb == 0:
+				continue
+			var c := Color(0.3, 0.7, 1.0) * (0.9 if ka > 0 and kb > 0 else 0.4)
+			var oa: int = stars[a]["owner"]
+			if oa >= 0 and oa == stars[b]["owner"] and ka > 0 and kb > 0:
+				c = empires[oa]["color"]
+			pts.append(_star_local(a))
+			pts.append(_star_local(b))
+			cols.append(c)
+			cols.append(c)
+	var mesh := ArrayMesh.new()
+	if not pts.is_empty():
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = pts
+		arrays[Mesh.ARRAY_COLOR] = cols
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+	_lanes_mesh.mesh = mesh
+	_refresh_ships()
+
+
+func _ship_spot(ship: Dictionary) -> Array:
+	var a := _star_local(ship["at"])
+	if ship["path"].is_empty():
+		var phase := float(ship["id"]) * 1.7 + float(day) * 0.05
+		return [a + Vector3(cos(phase), 0.0, sin(phase)) * 0.022, Vector3(-sin(phase), 0, cos(phase))]
+	var b := _star_local(ship["path"][0])
+	var length := a.distance_to(b)
+	var lane := (stars[ship["at"]]["pos"] as Vector2).distance_to(stars[ship["path"][0]]["pos"])
+	var t := clampf(float(ship["prog"]) / maxf(lane, 0.0001), 0.0, 1.0)
+	return [a.lerp(b, t) + Vector3(0, 0.008, 0), (b - a) / maxf(length, 0.0001)]
+
+
+func _refresh_ships() -> void:
+	if _ship_mm == null:
+		return
+	var seen := ships.filter(func(s): return s["empire"] == 0 or _known(0, s["at"]) > 0)
+	var mm := _ship_mm.multimesh
+	mm.instance_count = seen.size()
+	for i in seen.size():
+		var spot := _ship_spot(seen[i])
+		var dir: Vector3 = spot[1]
+		var basis := Basis.looking_at(dir, Vector3.UP) * Basis(Vector3.RIGHT, -PI / 2.0)
+		mm.set_instance_transform(i, Transform3D(basis, spot[0]))
+		mm.set_instance_color(i, empires[seen[i]["empire"]]["color"])
+
+
+func _orbit_r(i: int, count: int) -> float:
+	if count <= 1:
+		return (ORBIT_R[0] + ORBIT_R[1]) * 0.4
+	return lerpf(ORBIT_R[0], ORBIT_R[1], float(i) / float(count - 1))
+
+
+func _make_system() -> void:
+	_system_node = Node3D.new()
+	_system_node.name = "system"
+	_holo.add_child(_system_node)
+	var star: Dictionary = stars[view_star]
+	var info: Dictionary = STAR_KINDS[star["kind"]]
+	var sun := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.06 * float(info["r"])
+	sm.height = sm.radius * 2.0
+	sm.radial_segments = 20
+	sm.rings = 10
+	sun.mesh = sm
+	var sun_mat := StandardMaterial3D.new()
+	sun_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	sun_mat.albedo_color = info["color"]
+	sun.material_override = sun_mat
+	_system_node.add_child(sun)
+	var title := Label3D.new()
+	title.text = star["name"]
+	title.pixel_size = 0.001
+	title.font_size = 40
+	title.outline_size = 10
+	title.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	title.position = Vector3(0, 0.12, 0)
+	_system_node.add_child(title)
+	var known := _known(0, view_star)
+	var ps: Array = star["planets"] if known == 2 else []
+	if known < 2:
+		title.text += "\n(not surveyed)"
+	for i in ps.size():
+		var pl: Dictionary = ps[i]
+		var r := _orbit_r(i, ps.size())
+		_system_node.add_child(_orbit_line(r, Color(0.2, 0.6, 0.9) * 0.5))
+		var node := Node3D.new()
+		_system_node.add_child(node)
+		var ball := MeshInstance3D.new()
+		var bm := SphereMesh.new()
+		bm.radius = 0.016 + 0.007 * pl["size"]
+		bm.height = bm.radius * 2.0
+		bm.radial_segments = 14
+		bm.rings = 7
+		ball.mesh = bm
+		ball.material_override = _mat(CLIMATE_COLORS[pl["climate"]], 0.35)
+		node.add_child(ball)
+		var moons := []
+		for m in pl["moons"]:
+			var moon := MeshInstance3D.new()
+			var mmesh := SphereMesh.new()
+			mmesh.radius = 0.006
+			mmesh.height = 0.012
+			mmesh.radial_segments = 8
+			mmesh.rings = 4
+			moon.mesh = mmesh
+			moon.material_override = _mat(Color(0.7, 0.7, 0.72), 0.2)
+			node.add_child(moon)
+			moons.append(moon)
+		var label := Label3D.new()
+		label.text = pl["name"].get_slice(" ", pl["name"].get_slice_count(" ") - 1)
+		label.pixel_size = 0.0007
+		label.font_size = 32
+		label.outline_size = 8
+		label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		label.position = Vector3(0, bm.radius + 0.025, 0)
+		node.add_child(label)
+		if pl["owner"] >= 0:
+			var badge := MeshInstance3D.new()
+			var hex := CylinderMesh.new()
+			hex.top_radius = bm.radius + 0.012
+			hex.bottom_radius = bm.radius + 0.012
+			hex.height = 0.003
+			hex.radial_segments = 6
+			hex.rings = 1
+			badge.mesh = hex
+			var bmat := StandardMaterial3D.new()
+			bmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			bmat.albedo_color = empires[pl["owner"]]["color"]
+			bmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			bmat.albedo_color.a = 0.55
+			badge.material_override = bmat
+			badge.position = Vector3(0, -bm.radius - 0.006, 0)
+			node.add_child(badge)
+		_planet_nodes.append({"node": node, "moons": moons, "orbit_r": r, "phase": float(pl["phase"]), "speed": 0.02 / maxf(r, 0.05), "radius": bm.radius})
+	if star["owner"] >= 0:
+		var claim := _orbit_line(0.075, empires[star["owner"]]["color"])
+		_system_node.add_child(claim)
+	_refresh_system_ships()
+	_place_planets()
+
+
+func _orbit_line(r: float, color: Color) -> MeshInstance3D:
+	var pts := PackedVector3Array()
+	var n := 64
+	for i in n:
+		var a := TAU * i / n
+		var b := TAU * (i + 1) / n
+		pts.append(Vector3(cos(a), 0, sin(a)) * r)
+		pts.append(Vector3(cos(b), 0, sin(b)) * r)
+	var cols := PackedColorArray()
+	cols.resize(pts.size())
+	cols.fill(color)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = pts
+	arrays[Mesh.ARRAY_COLOR] = cols
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+	var line := MeshInstance3D.new()
+	line.mesh = mesh
+	line.material_override = _holo_material(1.0)
+	return line
+
+
+func _refresh_system_ships() -> void:
+	if _system_node == null:
+		return
+	for entry in _sys_ships:
+		if is_instance_valid(entry["node"]):
+			entry["node"].queue_free()
+	_sys_ships.clear()
+	for ship in ships:
+		if ship["at"] != view_star or not ship["path"].is_empty():
+			continue
+		var node := MeshInstance3D.new()
+		var cone := CylinderMesh.new()
+		cone.top_radius = 0.0
+		cone.bottom_radius = 0.008
+		cone.height = 0.026
+		cone.radial_segments = 6
+		cone.rings = 1
+		node.mesh = cone
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.albedo_color = empires[ship["empire"]]["color"]
+		node.material_override = m
+		_system_node.add_child(node)
+		_sys_ships.append({"node": node, "ship": ship["id"], "phase": float(ship["id"]) * 2.1})
+	_place_planets()
+
+
+# Planets on their orbits, moons round them, ships circling where they work.
+func _place_planets() -> void:
+	var t := float(day) + _day_t
+	for i in _planet_nodes.size():
+		var e: Dictionary = _planet_nodes[i]
+		var a: float = e["phase"] + t * e["speed"]
+		e["node"].position = Vector3(cos(a), 0, sin(a)) * e["orbit_r"]
+		var moons: Array = e["moons"]
+		for m in moons.size():
+			var ma := t * 0.15 + m * TAU / maxf(1, moons.size())
+			moons[m].position = Vector3(cos(ma), 0.0, sin(ma)) * (e["radius"] + 0.018)
+	for entry in _sys_ships:
+		var ship := ship_by_id(entry["ship"])
+		if ship.is_empty():
+			continue
+		var center := Vector3.ZERO
+		var r := 0.085
+		if ship["task"] == "settle" and ship["planet"] >= 0 and ship["planet"] < _planet_nodes.size():
+			center = _planet_nodes[ship["planet"]]["node"].position
+			r = _planet_nodes[ship["planet"]]["radius"] + 0.03
+		var a: float = entry["phase"] + t * 0.12
+		var pos := center + Vector3(cos(a), 0.01, sin(a)) * r
+		var dir := Vector3(-sin(a), 0, cos(a))
+		entry["node"].transform = Transform3D(Basis.looking_at(dir, Vector3.UP) * Basis(Vector3.RIGHT, -PI / 2.0), pos)
+
+
+func _apply_view_transform() -> void:
+	var node: Node3D = _galaxy_node if _galaxy_node != null else _system_node
+	if node == null:
+		return
+	node.transform = Transform3D(Basis(Vector3.UP, _turn).scaled(Vector3.ONE * _zoom), Vector3(_pan.x, 0, _pan.y))
+
+
+func _map_node() -> Node3D:
+	return _galaxy_node if _galaxy_node != null else _system_node
+
+
+func _place_pick_ring() -> void:
+	if _pick_ring == null:
+		return
+	_pick_ring.visible = false
+	var node := _map_node()
+	if node == null:
+		return
+	if view == "galaxy" and selected.has("star") and not selected.has("planet"):
+		_pick_ring.global_position = node.to_global(_star_local(int(selected["star"])))
+		_pick_ring.visible = true
+	elif view == "galaxy" and selected.has("ship"):
+		var ship := ship_by_id(int(selected["ship"]))
+		if not ship.is_empty():
+			_pick_ring.global_position = node.to_global(_ship_spot(ship)[0])
+			_pick_ring.visible = true
+	elif view == "system" and selected.has("planet") and int(selected["planet"]) < _planet_nodes.size():
+		_pick_ring.global_position = _planet_nodes[int(selected["planet"])]["node"].global_position
+		_pick_ring.visible = true
+
+
+# --- Pointing and the grips -------------------------------------------------------------
+
+func _ray() -> Array:
+	var hand := ctx.get("right") as Node3D
+	if hand == null:
+		return []
+	return [hand.global_position, -hand.global_transform.basis.z]
+
+
+# What the right hand points at: the nearest star (galaxy) or planet / star (system).
+func pointed() -> Dictionary:
+	var ray := _ray()
+	var node := _map_node()
+	if ray.is_empty() or node == null:
+		return {}
+	var from: Vector3 = ray[0]
+	var dir: Vector3 = ray[1]
+	var best := {}
+	var best_score := INF
+	var center := _bridge.global_position
+	if view == "galaxy":
+		for s in stars.size():
+			var at := node.to_global(_star_local(s))
+			if Vector2(at.x - center.x, at.z - center.z).length() > CLIP_R:
+				continue
+			var t := (at - from).dot(dir)
+			if t <= 0.0:
+				continue
+			var miss := (from + dir * t).distance_to(at)
+			var room := maxf(PICK_MIN, STAR_SIZE * _zoom * 2.0)
+			if miss < room and miss / room + t * 0.05 < best_score:
+				best_score = miss / room + t * 0.05
+				best = {"star": s}
+	else:
+		var sun := node.global_position
+		for p in _planet_nodes.size():
+			var at: Vector3 = _planet_nodes[p]["node"].global_position
+			var t := (at - from).dot(dir)
+			if t <= 0.0:
+				continue
+			var miss := (from + dir * t).distance_to(at)
+			var room := maxf(PICK_MIN, (_planet_nodes[p]["radius"] + 0.012) * _zoom)
+			if miss < room and miss / room < best_score:
+				best_score = miss / room
+				best = {"star": view_star, "planet": p}
+		if best.is_empty():
+			var t := (sun - from).dot(dir)
+			if t > 0.0 and (from + dir * t).distance_to(sun) < 0.06 * _zoom:
+				best = {"star": view_star}
+	return best
+
+
+func _tap() -> void:
+	var hit := pointed()
+	if hit.is_empty():
+		return
+	if _controls:
+		_controls.call("pulse", "right", 0.3, 0.04)
+	# One of your ships picked and a star pointed at: send it.
+	if view == "galaxy" and selected.has("ship") and not hit.has("planet"):
+		var ship := ship_by_id(int(selected["ship"]))
+		if not ship.is_empty() and ship["empire"] == 0 and hit["star"] != ship["at"]:
+			_order_command({"ship": ship["id"], "act": "move", "star": hit["star"]})
+			return
+	if view == "galaxy" and selected.get("star", -1) == hit["star"] and not selected.has("planet") and _known(0, hit["star"]) > 0:
+		set_view("system", hit["star"])
+		return
+	select(hit)
+
+
+func _back() -> void:
+	if _shown(CARD):
+		_hide(CARD)
+		if selected.has("planet"):
+			select({"star": selected["star"]})
+		return
+	if view == "system":
+		var s := view_star
+		set_view("galaxy", -1)
+		select({"star": s})
+		return
+	if not selected.is_empty():
+		select({})
+
+
+func _grip(hand: String, down: bool) -> void:
+	var c := ctx.get(hand) as Node3D
+	if c == null:
+		return
+	if down:
+		_grips[hand] = c.global_position
+	else:
+		_grips.erase(hand)
+	_grip_begin()
+
+
+# Remembers the map's pan, zoom and turn as the grips stand now.
+func _grip_begin() -> void:
+	_grip_start = {"zoom": _zoom, "turn": _turn, "pan": _pan}
+	if _grips.size() == 2:
+		var l := (ctx["left"] as Node3D).global_position
+		var r := (ctx["right"] as Node3D).global_position
+		_grip_start["span"] = maxf(0.05, Vector2(l.x - r.x, l.z - r.z).length())
+		_grip_start["angle"] = atan2(r.z - l.z, r.x - l.x)
+		_grip_start["mid"] = _to_table((l + r) / 2.0)
+	elif _grips.size() == 1:
+		var hand: String = _grips.keys()[0]
+		_grip_start["hand"] = _to_table((ctx[hand] as Node3D).global_position)
+
+
+func _to_table(p: Vector3) -> Vector2:
+	var local := _bridge.to_local(p)
+	return Vector2(local.x, local.z)
+
+
+func _grip_move() -> void:
+	if _grips.is_empty() or _grip_start.is_empty():
+		return
+	var max_zoom: float = ZOOM[1] if view == "galaxy" else 3.0
+	if _grips.size() == 2 and _grip_start.has("span"):
+		var l := (ctx["left"] as Node3D).global_position
+		var r := (ctx["right"] as Node3D).global_position
+		var span := maxf(0.05, Vector2(l.x - r.x, l.z - r.z).length())
+		var angle := atan2(r.z - l.z, r.x - l.x)
+		var z := clampf(_grip_start["zoom"] * span / _grip_start["span"], ZOOM[0], max_zoom)
+		var turn_by: float = -(angle - _grip_start["angle"])
+		var mid := _to_table((l + r) / 2.0)
+		var pivot: Vector2 = _grip_start["mid"]
+		# Zoom and turn round the point between the hands, which follows them.
+		var rel: Vector2 = (_grip_start["pan"] - pivot).rotated(-turn_by) * (z / _grip_start["zoom"])
+		_zoom = z
+		_turn = _grip_start["turn"] + turn_by
+		_pan = mid + rel
+	elif _grips.size() == 1 and _grip_start.has("hand"):
+		var hand: String = _grips.keys()[0]
+		var now := _to_table((ctx[hand] as Node3D).global_position)
+		_pan = _grip_start["pan"] + (now - _grip_start["hand"])
+	var limit := HOLO_R * _zoom
+	if _pan.length() > limit:
+		_pan = _pan.normalized() * limit
+	_apply_view_transform()
+	_place_pick_ring()
+
+
+func _show_hover(on: bool) -> void:
+	if _hover_ring != null and is_instance_valid(_hover_ring):
+		_hover_ring.visible = on
+	if _hover_label != null and is_instance_valid(_hover_label):
+		_hover_label.visible = on
+
+
+func _update_hover() -> void:
+	var hit := pointed() if not _pointing_at_window() else {}
+	if hit == _hover:
+		return
+	_hover = hit
+	if hit.is_empty():
+		_show_hover(false)
+		return
+	var node := _map_node()
+	var at: Vector3
+	var label: String
+	if hit.has("planet"):
+		at = _planet_nodes[hit["planet"]]["node"].global_position
+		label = stars[hit["star"]]["planets"][hit["planet"]]["name"]
+	elif view == "galaxy":
+		at = node.to_global(_star_local(hit["star"]))
+		label = stars[hit["star"]]["name"] if _known(0, hit["star"]) > 0 else "Uncharted"
+	else:
+		at = node.global_position
+		label = stars[hit["star"]]["name"]
+	_hover_ring.global_position = at
+	_hover_label.global_position = at + Vector3(0, 0.035, 0)
+	_hover_label.text = label
+	_show_hover(true)
+	if _controls:
+		_controls.call("pulse", "right", 0.1, 0.02)
+
+
+# --- Each frame (only while a game is played) ---------------------------------------------
+
+func _process(delta: float) -> void:
+	if _bridge == null:
+		set_process(false)
+		return
+	if running and _have_game:
+		if speed > 0:
+			_day_t += delta * speed
+			var whole := int(_day_t)
+			if whole > 0:
+				_day_t -= whole
+				advance_days(whole)
+				_top_t += delta
+		if _map_due:
+			_map_due = false
+			if view == "galaxy":
+				_refresh_galaxy()
+			else:
+				_refresh_system_ships()
+		elif view == "galaxy" and speed > 0:
+			_refresh_ships()
+		if view == "system":
+			_place_planets()
+		if not _held:
+			_grip_move()
+			_update_hover()
+		_place_pick_ring()
+	_ui_t += delta
+	if _ui_t >= 0.5:
+		_ui_t = 0.0
+		if running and speed > 0:
+			_update_top_line()
+		for p in _ui_due.keys():
+			match p:
+				TOP: _build_top()
+				OUT: if _shown(OUT): _build_outliner()
+				SEL: if _shown(SEL): _build_selection()
+				CARD: if _shown(CARD): _build_card()
+		_ui_due.clear()
+	if not running and _ui_due.is_empty():
+		set_process(false)
+
+
+# --- Saving -----------------------------------------------------------------------------
+
+func _save_command(_request: Dictionary) -> Dictionary:
+	if not _have_game:
+		return {"ok": false, "error": "there's no game to save"}
+	var problem := _save_game(true)
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	_news("Game saved.")
+	return {"ok": true, "file": _save_path}
+
+
+func _game_path() -> String:
+	return _lib.world_file(SAVE_FILE) if _lib else ""
+
+
+func _save_game(_always := false) -> String:
+	if not _have_game:
+		return ""
+	if _save_path.is_empty():
+		_save_path = _game_path()
+	if _save_path.is_empty():
+		return "no place to save"
+	var es := []
+	for e in empires:
+		es.append({"name": e["name"], "color": e["color"].to_html(false), "climate": e["climate"], "home": e["home"], "res": e["res"], "ai": e["ai"],
+			"known": Marshalls.raw_to_base64(e["known"])})
+	var st := []
+	for s in stars.size():
+		var ps := []
+		for pl in stars[s]["planets"]:
+			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"],
+				"building": pl.get("building", {}), "yard": pl.get("yard", {}), "capital": pl.get("capital", false)})
+		st.append({"owner": stars[s]["owner"], "anomaly": stars[s]["anomaly"], "planets": ps})
+	var data := {"version": SAVE_VERSION, "seed": game_seed, "size": size_name, "shape": shape, "day": day, "speed": speed,
+		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships, "log": log_lines, "view": view, "view_star": view_star}
+	DirAccess.make_dir_recursive_absolute(_save_path.get_base_dir())
+	return _lib.write_json(_save_path, data)
+
+
+func _load_game() -> bool:
+	_save_path = _game_path()
+	_have_game = false
+	if _save_path.is_empty() or _lib == null:
+		return false
+	var got = _lib.read_json(_save_path)
+	if typeof(got) != TYPE_DICTIONARY or int(got.get("version", 0)) != SAVE_VERSION or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
+		return false
+	game_seed = int(got["seed"])
+	size_name = got["size"]
+	shape = got["shape"]
+	stars = make_galaxy(game_seed, size_name, shape)
+	var st: Array = got.get("stars", [])
+	if st.size() != stars.size():
+		return false
+	for s in stars.size():
+		stars[s]["owner"] = int(st[s]["owner"])
+		stars[s]["anomaly"] = bool(st[s]["anomaly"])
+		var ps := []
+		var saved: Array = st[s]["planets"]
+		for i in saved.size():
+			var d: Dictionary = saved[i]
+			var phase: float = stars[s]["planets"][i]["phase"] if i < stars[s]["planets"].size() else 0.0
+			var pl := _planet("%s %s" % [stars[s]["name"], ROMAN[i]], d["climate"], int(d["size"]), int(d["moons"]), phase)
+			pl["owner"] = int(d["owner"])
+			pl["slots"] = d["slots"]
+			pl["building"] = _ints(d.get("building", {}), ["slot"])
+			pl["yard"] = d.get("yard", {})
+			if d.get("capital", false):
+				pl["capital"] = true
+			ps.append(pl)
+		stars[s]["planets"] = ps
+	empires.clear()
+	for e in got.get("empires", []):
+		var known := Marshalls.base64_to_raw(e["known"])
+		if known.size() != stars.size():
+			return false
+		var res := {}
+		for r in RES:
+			res[r] = float(e["res"].get(r, 0.0))
+		empires.append({"name": e["name"], "color": Color(e["color"]), "climate": e["climate"], "home": int(e["home"]), "res": res, "ai": bool(e["ai"]), "known": known})
+	if empires.is_empty():
+		return false
+	ships.clear()
+	for s in got.get("ships", []):
+		var ship: Dictionary = _ints(s, ["id", "empire", "at", "star", "planet"])
+		var path := []
+		for p in s.get("path", []):
+			path.append(int(p))
+		ship["path"] = path
+		ship["prog"] = float(s.get("prog", 0.0))
+		ship["left"] = float(s.get("left", 0.0))
+		ships.append(ship)
+	day = int(got.get("day", 0))
+	speed = int(got.get("speed", 1)) if int(got.get("speed", 1)) in SPEEDS else 1
+	_next_ship = int(got.get("next_ship", ships.size() + 1))
+	log_lines = got.get("log", [])
+	view = got.get("view", "galaxy") if got.get("view") in ["galaxy", "system"] else "galaxy"
+	view_star = int(got.get("view_star", -1))
+	if view == "system" and (view_star < 0 or view_star >= stars.size()):
+		view = "galaxy"
+		view_star = -1
+	selected = {}
+	_day_t = 0.0
+	_have_game = true
+	return true
+
+
+func _ints(d: Dictionary, keys: Array) -> Dictionary:
+	var out := d.duplicate()
+	for k in keys:
+		if out.has(k):
+			out[k] = int(out[k])
+	return out
+
+
+# --- Sounds (made in code) ------------------------------------------------------------------
+
+func _make_sounds() -> void:
+	if not _sounds.is_empty():
+		return
+	_sounds["tick"] = _tone([1800.0], 0.04, 60.0, 0.25)
+	_sounds["order"] = _tone([660.0, 990.0], 0.14, 18.0, 0.35)
+	_sounds["arrive"] = _tone([523.0, 784.0], 0.22, 10.0, 0.3)
+	_sounds["chime"] = _tone([784.0, 1175.0, 1568.0], 0.6, 5.0, 0.3)
+	_sounds["deny"] = _tone([220.0, 185.0], 0.18, 14.0, 0.35)
+	_sounds["drone"] = _drone_wave()
+
+
+# A few sine tones one after another (an arpeggio), fading out. 22 kHz mono.
+func _tone(notes: Array, seconds: float, decay: float, volume: float) -> AudioStreamWAV:
+	var rate := 22050
+	var count := int(rate * seconds)
+	var data := PackedByteArray()
+	data.resize(count * 2)
+	var step := float(count) / notes.size()
+	for i in count:
+		var t := float(i) / rate
+		var n: int = mini(int(i / step), notes.size() - 1)
+		var local := (i - n * step) / rate
+		var v := sin(TAU * float(notes[n]) * t) * exp(-decay * local) * minf(1.0, local / 0.004)
+		v *= minf(1.0, (seconds - t) / 0.01)
+		data.encode_s16(i * 2, clampi(int(v * volume * 32000.0), -32768, 32767))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = data
+	return wav
+
+
+# Four seconds of low hum that loops without a seam (whole cycles of each tone).
+func _drone_wave() -> AudioStreamWAV:
+	var rate := 11025
+	var seconds := 4
+	var count := rate * seconds
+	var data := PackedByteArray()
+	data.resize(count * 2)
+	var tones := [[55.0, 0.5], [82.5, 0.25], [110.25, 0.15], [0.25, 0.0]]
+	for i in count:
+		var t := float(i) / rate
+		var swell := 0.75 + 0.25 * sin(TAU * 0.25 * t)
+		var v := 0.0
+		for tone in tones:
+			v += sin(TAU * tone[0] * t) * tone[1]
+		data.encode_s16(i * 2, clampi(int(v * swell * 9000.0), -32768, 32767))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = data
+	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	wav.loop_begin = 0
+	wav.loop_end = count
+	return wav
+
+
+func _start_drone() -> void:
+	if _drone >= 0 or not settings["sounds"] or _audio == null or not is_instance_valid(_audio) or not _sounds.has("drone"):
+		return
+	_drone = int(_audio.call("play", _sounds["drone"], {"bus": "ambient", "volume": 0.35, "loop": true}))
+
+
+func _sound(kind: String, volume: float) -> void:
+	if not settings["sounds"] or not _sounds.has(kind):
+		return
+	last_sound = kind
+	if _audio and is_instance_valid(_audio):
+		_audio.call("play", _sounds[kind], {"bus": "ui", "volume": volume})
