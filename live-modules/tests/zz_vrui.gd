@@ -76,6 +76,28 @@ func _go() -> void:
 		if panel.get("id_panel") == "zz_win":
 			saved_ids = panel.get("elements", []).map(func(e): return e["id"])
 	_check("ui.json written by the end of the frame", saved_ids == ["t"], saved_ids)
+	# A text's words changed alone: the label takes them, the panel isn't built again.
+	var vrui: SlopitectModule = ctx["modules"].module("vrui")
+	var label: Node = vrui.call("_find_node", "zz_win", "t")
+	_heard.clear()
+	r = _r({"cmd": "ui_element_update", "id_panel": "zz_win", "id_element": "t", "text": "new words"})
+	var same: Node = vrui.call("_find_node", "zz_win", "t")
+	_check("text-only update: same label, new words, panel_changed", r.get("ok", false) and same == label and same is Label
+		and (same as Label).text == "new words" and _heard == [["changed", "zz_win"]], [r, same, _heard])
+	_check("text-only update: kept in the panel", _r({"cmd": "ui_get", "id_panel": "zz_win"})["panel"]["elements"][0]["text"] == "new words")
+	_check("text-only update: a bad text is still refused", not _r({"cmd": "ui_element_update", "id_panel": "zz_win", "id_element": "t", "text": 5}).get("ok", true))
+	r = _r({"cmd": "ui_element_update", "id_panel": "zz_win", "id_element": "t", "text": "bigger", "font_size": 40})
+	var rebuilt: Node = vrui.call("_find_node", "zz_win", "t")
+	_check("another field changed: the panel is built again", r.get("ok", false) and is_instance_valid(rebuilt) and rebuilt != label
+		and (rebuilt as Label).text == "bigger", [r, rebuilt])
+	await get_tree().process_frame
+	await get_tree().process_frame
+	saved = JSON.parse_string(FileAccess.get_file_as_string("user://ui.json"))
+	var saved_text := ""
+	for panel in (saved if saved is Array else []):
+		if panel.get("id_panel") == "zz_win":
+			saved_text = panel["elements"][0].get("text", "")
+	_check("text update saved in ui.json", saved_text == "bigger", saved_text)
 	_heard.clear()
 	_r({"cmd": "ui_remove", "id_panel": "zz_win"})
 	_check("removed: changed and hidden", ["changed", "zz_win"] in _heard and ["shown", "zz_win", false] in _heard, _heard)

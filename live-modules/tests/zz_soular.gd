@@ -338,6 +338,39 @@ func _go() -> void:
 		if o >= 0 and not _g.stars[s]["lanes"].any(func(x): return _g.stars[x]["owner"] == o) and s != _g.empires[o]["home"]:
 			owners_ok = false
 	_check("every claimed system touches its owner's territory", owners_ok)
+	# --- Speed: the owner index, ship-only redraws, the yearly save off the frame ------------------
+	var index_ok := true
+	for e in _g.empires.size():
+		var stars_brute := []
+		var cols_brute := []
+		for si in _g.stars.size():
+			if _g.stars[si]["owner"] == e: stars_brute.append(si)
+			for p in _g.stars[si]["planets"].size():
+				if _g.stars[si]["planets"][p]["owner"] == e: cols_brute.append([si, p])
+		if _g._owned_stars(e) != stars_brute or _g._colonies_of(e) != cols_brute:
+			index_ok = false
+	_check("the owner index matches a count of the whole galaxy after two years", index_ok)
+	var mover := {}
+	for ship in _g.ships:
+		if ship["empire"] == 0 and ship["path"].is_empty() and ship["task"] == "":
+			mover = ship
+	if not mover.is_empty():
+		var next_star := -1
+		for o in _g.stars[mover["at"]]["lanes"]:
+			next_star = o
+		_g.order(mover, "move", next_star)
+		_g._map_due = false
+		_g._ships_due = false
+		_g.advance_days(1)
+		_check("a ship under way redraws the ships, not the whole map", _g._ships_due and not _g._map_due, [_g._ships_due, _g._map_due])
+	var year_start: int = _g.day
+	_g._save_path = ""
+	_g.advance_days(_g.YEAR - _g.day % _g.YEAR)
+	_check("the yearly save runs on a worker", _g._save_task >= 0, _g._save_task)
+	_g._wait_for_save()
+	var yearly = JSON.parse_string(FileAccess.get_file_as_string(_g._game_path()))
+	_check("the yearly save is written whole", yearly is Dictionary and int(yearly.get("day", -1)) == _g.day and yearly.get("stars", []).size() == _g.stars.size(),
+		[year_start, _g.day, yearly.get("day") if yearly is Dictionary else yearly])
 	var st := _run({"cmd": "soular_status"})
 	_check("soular_status reports the game", st.get("game", false) and st["empire"]["name"] == you["name"] and st["worlds"].size() >= 2, st.keys())
 

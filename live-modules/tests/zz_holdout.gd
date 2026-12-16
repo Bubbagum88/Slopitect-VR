@@ -106,6 +106,31 @@ func _you() -> Vector3:
 	return _h._cam_local()
 
 
+# Steps from seed over the free cells (inside: the open rooms; outside: no room),
+# the straightforward way, to check holdout's own field against.
+func _ref_field(seed: int, inside: bool) -> PackedInt32Array:
+	var rooms: Array = _h._map["rooms"].keys()
+	var dist := PackedInt32Array()
+	dist.resize(_h._gw * _h._gh)
+	dist.fill(-1)
+	if seed < 0:
+		return dist
+	dist[seed] = 0
+	var queue := [seed]
+	while not queue.is_empty():
+		var i: int = queue.pop_front()
+		var x: int = i % _h._gw
+		for n in [i - 1 if x > 0 else -1, i + 1 if x < _h._gw - 1 else -1, i - _h._gw, i + _h._gw]:
+			if n < 0 or n >= dist.size() or dist[n] != -1 or _h._blocked[n] == 1:
+				continue
+			var r: int = _h._cell_room[n]
+			if (inside and (r < 0 or not _h.open_rooms.has(rooms[r]))) or (not inside and r != -1):
+				continue
+			dist[n] = dist[i] + 1
+			queue.append(n)
+	return dist
+
+
 func _go() -> void:
 	Engine.max_fps = 60
 	await _frames(5)
@@ -481,6 +506,24 @@ func _go() -> void:
 	_check("the map is in Settings too", map_setting.size() == 1 and map_setting[0]["options"].size() == _h.MAP_ORDER.size())
 	_check("holdout_start takes a map", (await _r({"cmd": "holdout_start", "map": "lodge"})).get("ok", false) and _h.running
 		and _h.open_rooms.keys() == [_h.MAPS["lodge"]["start"]])
+	# The pathing fields, made flat for speed, match a plain search of the grid.
+	var here_cell: int = _h._cell_of(_h._cam_local())
+	_h._make_in_field(here_cell)
+	_check("the field to you (start room open) matches a plain search", _h._in_field == _ref_field(here_cell, true), here_cell)
+	for room in _h._map["rooms"]:
+		_h.open_rooms[room] = true
+	_h._make_in_field(here_cell)
+	_check("the field to you (every room open) matches a plain search", _h._in_field == _ref_field(here_cell, true))
+	var outs_ok := true
+	for wnd in _h._map["windows"]:
+		var o := Vector3(wnd["out"][0], 0, wnd["out"][1])
+		if _h._out_fields[wnd["id"]] != _ref_field(_h._cell_of(Vector3(wnd["at"][0], 0, wnd["at"][1]) + o * 0.55), false):
+			outs_ok = false
+	_check("the fields outside to each window match a plain search", outs_ok)
+	for room in _h._map["rooms"].keys():
+		if room != _h.MAPS["lodge"]["start"]:
+			_h.open_rooms.erase(room)
+	_h._in_dirty = true
 
 	# The one-barrier map: one room, one window, and the dead find their way to it.
 	_run({"cmd": "holdout_stop"})

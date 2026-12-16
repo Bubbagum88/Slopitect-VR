@@ -1238,8 +1238,31 @@ func _element_update(request: Dictionary) -> Dictionary:
 	var checked := _check_panel(merged, false, true)
 	if checked.has("error"):
 		return {"ok": false, "error": checked["error"]}
+	var id_panel: String = merged["id_panel"]
+	var before := _find_in(panels[index]["elements"], target["id"])
+	var after := _find_in(checked["panel"]["elements"], target["id"])
 	panels[index] = checked["panel"]
-	return _changed(merged["id_panel"], {"ok": true, "element": _find_in(checked["panel"]["elements"], target["id"])})
+	if _only_text_changed(before, after) and _find_node(id_panel, after["id"]) is Label:
+		# Only the words of a text changed: its label takes them, and the
+		# panel isn't built again (a text's place doesn't hang on its words).
+		_save()
+		if not _live_text.has(id_panel + "/" + after["id"]):
+			_set_label_text(id_panel, after["id"], after["text"])
+		panel_changed.emit(id_panel)
+		_tell(id_panel)
+		return {"ok": true, "element": after}
+	return _changed(id_panel, {"ok": true, "element": after})
+
+
+# Whether an element is a text whose fields are all the same but "text".
+func _only_text_changed(before: Dictionary, after: Dictionary) -> bool:
+	if before.get("type") != "text" or after.get("type") != "text" or before.has("source") or after.has("source"):
+		return false
+	var a := before.duplicate()
+	var b := after.duplicate()
+	a.erase("text")
+	b.erase("text")
+	return a == b
 
 
 func _element_remove(request: Dictionary) -> Dictionary:

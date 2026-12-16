@@ -288,6 +288,7 @@ func _audio_gone(_old: SlopitectModule) -> void:
 func _exit_tree() -> void:
 	_stop_game()
 	_save_game()
+	_wait_for_save()
 	_stage_off()
 	for p in PANELS:
 		ctx["server"].run({"cmd": "ui_remove", "id_panel": p})
@@ -472,9 +473,17 @@ func _due(id_panel: String) -> void:
 		set_process(true)
 
 
+# What each panel was last drawn with: drawing the same again is skipped
+# (vrui rebuilds every element of a panel it's sent).
+var _drawn := {}
+
+
 func _put_panel(id_panel: String, title: String, size: Vector2, els: Array, extra := {}) -> String:
 	var request := {"id_panel": id_panel, "elements": els}
+	var key := [els, extra.get("pages"), extra.get("title")]
 	if _panel_exists(id_panel):
+		if _drawn.get(id_panel) == key:
+			return ""
 		request["cmd"] = "ui_update"
 		for k in extra:
 			if k in ["pages", "title"]:
@@ -483,7 +492,11 @@ func _put_panel(id_panel: String, title: String, size: Vector2, els: Array, extr
 		request.merge({"cmd": "ui_add", "title": title, "size": [size.x, size.y], "chrome": true, "visible": false})
 		request.merge(extra)
 	var reply := _run(request)
-	return "" if reply.get("ok", false) else "%s: %s" % [id_panel, reply.get("error", "couldn't be drawn")]
+	if not reply.get("ok", false):
+		_drawn.erase(id_panel)
+		return "%s: %s" % [id_panel, reply.get("error", "couldn't be drawn")]
+	_drawn[id_panel] = key.duplicate(true)
+	return ""
 
 
 func _build_window() -> String:
@@ -584,17 +597,37 @@ func _build_top() -> void:
 	els.append({"type": "text", "id": "res", "text": _res_line(0), "at": [0.0, -0.035], "width": w})
 	var place := _panel_place(0.0, -0.75, 1.62)
 	if _panel_exists(TOP):
+		if _drawn.get(TOP) == [els]:
+			return
 		_run({"cmd": "ui_update", "id_panel": TOP, "elements": els})
+		_drawn[TOP] = [els.duplicate(true)]
 	else:
+		_drawn.erase(TOP)
 		var request := {"cmd": "ui_add", "id_panel": TOP, "title": TITLE, "size": [TOP_SIZE.x, TOP_SIZE.y], "chrome": false, "visible": true, "scale": 1.3}
 		request.merge(place)
 		_run(request)
+	_top_texts.clear()
+	_update_top_line()  # the live date and resources over what was just drawn
+
+
+# The date and resources change many times a minute: they go through vrui's
+# set_text (the label alone, not saved, the panel not built again), and only
+# when they read differently from what's shown.
+var _top_texts := {}
 
 
 func _update_top_line() -> void:
-	if _panel_exists(TOP):
-		_run({"cmd": "ui_element_update", "id_panel": TOP, "id_element": "date", "text": _date()})
-		_run({"cmd": "ui_element_update", "id_panel": TOP, "id_element": "res", "text": _res_line(0)})
+	if not _panel_exists(TOP):
+		return
+	var ui: SlopitectModule = _lib.module("vrui") if _lib else null
+	for id_element in ["date", "res"]:
+		var text := _date() if id_element == "date" else _res_line(0)
+		if _top_texts.get(id_element) == text:
+			continue
+		_top_texts[id_element] = text
+		if ui and ui.has_method("set_text") and ui.call("set_text", TOP, id_element, text):
+			continue
+		_run({"cmd": "ui_element_update", "id_panel": TOP, "id_element": id_element, "text": text})
 
 
 func _res_line(e: int) -> String:
@@ -1074,7 +1107,7 @@ func _status(_request: Dictionary) -> Dictionary:
 		rivals.append({"name": empires[e]["name"], "systems": _owned_stars(e).size(), "worlds": _colonies_of(e).size(), "met": _known(0, empires[e]["home"]) > 0})
 	return {"ok": true, "game": true, "running": running, "in_world": _bridge != null, "day": day, "date": _date(), "speed": speed, "seed": game_seed,
 		"size": size_name, "shape": shape, "stars": stars.size(), "empire": {"name": you["name"], "climate": you["climate"], "home": you["home"],
-		"resources": you["res"].duplicate(), "income": income_of(0), "systems": _owned_stars(0), "surveyed": _surveyed_count(0)},
+		"resources": you["res"].duplicate(), "income": income_of(0), "systems": _owned_stars(0).duplicate(), "surveyed": _surveyed_count(0)},
 		"worlds": worlds, "ships": my_ships, "rivals": rivals, "selected": selected.duplicate(), "view": view, "view_star": view_star,
 		"news": log_lines.slice(maxi(0, log_lines.size() - 8)), "file": _save_path}
 
@@ -1152,6 +1185,8 @@ func new_game(new_seed: int, size_key: String, shape_key: String, climate: Strin
 	view_star = -1
 	_next_ship = 1
 	stars = make_galaxy(new_seed, size_key, shape_key)
+	_owners_changed()
+	_star_at = PackedVector3Array()
 	empires.clear()
 	var rng := RandomNumberGenerator.new()
 	rng.seed = new_seed * 31 + 7
@@ -1386,6 +1421,7 @@ func _make_home(e: int, s: int, rng: RandomNumberGenerator) -> void:
 	for i in 4:
 		pl["slots"][i] = ["power", "mine", "farm", "foundry"][i]
 	star["owner"] = e
+	_owners_changed()
 	_see(e, s, 2)
 	for o in star["lanes"]:
 		_see(e, o, 1)
@@ -1410,7 +1446,8 @@ func _surveyed_count(e: int) -> int:
 	return empires[e]["known"].count(2)
 
 
-var _map_due := false
+var _map_due := false            # what you know or who holds what changed: redraw the map
+var _ships_due := false          # only ships moved (or a day passed): place the ships again
 
 
 # --- Questions about the game ---------------------------------------------------------
@@ -1427,22 +1464,46 @@ func habitability(e: int, planet: Dictionary) -> float:
 	return 0.2
 
 
-func _owned_stars(e: int) -> Array:
-	var out := []
+# Who holds what, worked out in one pass over the galaxy and kept until an
+# owner changes (_owners_changed): the days, the months and the rivals ask
+# this many times each. Don't change the arrays these return.
+var _owners := {}               # "stars" -> {empire: [star...]}, "colonies" -> {empire: [[star, planet]...]}
+const _NONE := []
+
+
+func _owners_changed() -> void:
+	_owners = {}
+
+
+func _index_owners() -> void:
+	var by_star := {}
+	var by_colony := {}
 	for i in stars.size():
-		if stars[i]["owner"] == e:
-			out.append(i)
-	return out
+		var o: int = stars[i]["owner"]
+		if o >= 0:
+			if not by_star.has(o):
+				by_star[o] = []
+			by_star[o].append(i)
+		var ps: Array = stars[i]["planets"]
+		for p in ps.size():
+			var po: int = ps[p]["owner"]
+			if po >= 0:
+				if not by_colony.has(po):
+					by_colony[po] = []
+				by_colony[po].append([i, p])
+	_owners = {"stars": by_star, "colonies": by_colony}
+
+
+func _owned_stars(e: int) -> Array:
+	if _owners.is_empty():
+		_index_owners()
+	return _owners["stars"].get(e, _NONE)
 
 
 func _colonies_of(e: int) -> Array:
-	var out := []
-	for i in stars.size():
-		var ps: Array = stars[i]["planets"]
-		for p in ps.size():
-			if ps[p]["owner"] == e:
-				out.append([i, p])
-	return out
+	if _owners.is_empty():
+		_index_owners()
+	return _owners["colonies"].get(e, _NONE)
 
 
 func _ships_of(e: int) -> Array:
@@ -1670,7 +1731,7 @@ func _add_ship(e: int, kind: String, s: int) -> Dictionary:
 	_next_ship += 1
 	ships.append(ship)
 	_see(e, s, 1)
-	_map_due = true
+	_ships_due = true
 	return ship
 
 
@@ -1829,7 +1890,7 @@ func _day() -> void:
 	if day % MONTH == 0:
 		_month()
 	if day % YEAR == 0:
-		_save_game()
+		_save_game(false, true)
 
 
 func _fly(ship: Dictionary) -> void:
@@ -1846,7 +1907,7 @@ func _fly(ship: Dictionary) -> void:
 				_see(e, o, 1)
 			if ship["path"].is_empty():
 				_arrive(ship)
-		_map_due = true
+		_ships_due = true  # only the ships move: the stars and lanes stay as they are
 		return
 	if ship["task"] == "":
 		return
@@ -1870,6 +1931,7 @@ func _fly(ship: Dictionary) -> void:
 					_news("The outpost at %s couldn't be finished." % stars[s]["name"])
 				return
 			stars[s]["owner"] = e
+			_owners_changed()
 			_see(e, s, 2)
 			for o in stars[s]["lanes"]:
 				_see(e, o, 1)
@@ -1887,6 +1949,7 @@ func _fly(ship: Dictionary) -> void:
 				return
 			var pl: Dictionary = stars[s]["planets"][p]
 			pl["owner"] = e
+			_owners_changed()
 			ships.erase(ship)
 			_map_due = true
 			colony_founded.emit(s, p, e)
@@ -2575,6 +2638,17 @@ func _orbit_line(r: float, color: Color) -> MeshInstance3D:
 func _refresh_system_ships() -> void:
 	if _system_node == null:
 		return
+	var here := []
+	for ship in ships:
+		if ship["at"] == view_star and ship["path"].is_empty():
+			here.append(ship["id"])
+	var now := []
+	for entry in _sys_ships:
+		if is_instance_valid(entry["node"]):
+			now.append(entry["ship"])
+	if here == now:
+		_place_planets()  # the same ships: no new nodes
+		return
 	for entry in _sys_ships:
 		if is_instance_valid(entry["node"]):
 			entry["node"].queue_free()
@@ -2665,6 +2739,9 @@ func _ray() -> Array:
 	return [hand.global_position, -hand.global_transform.basis.z]
 
 
+var _star_at := PackedVector3Array()  # each star's place on the table (it never moves)
+
+
 # What the right hand points at: the nearest star (galaxy) or planet / star (system).
 func pointed() -> Dictionary:
 	var ray := _ray()
@@ -2677,8 +2754,13 @@ func pointed() -> Dictionary:
 	var best_score := INF
 	var center := _bridge.global_position
 	if view == "galaxy":
+		if _star_at.size() != stars.size():
+			_star_at.resize(stars.size())
+			for s in stars.size():
+				_star_at[s] = _star_local(s)
+		var xf := node.global_transform
 		for s in stars.size():
-			var at := node.to_global(_star_local(s))
+			var at := xf * _star_at[s]
 			if Vector2(at.x - center.x, at.z - center.z).length() > CLIP_R:
 				continue
 			var t := (at - from).dot(dir)
@@ -2849,14 +2931,20 @@ func _process(delta: float) -> void:
 				_day_t -= whole
 				advance_days(whole)
 				_top_t += delta
+				_ships_due = true  # idle ships circle their star day by day
 		if _map_due:
 			_map_due = false
+			_ships_due = false
 			if view == "galaxy":
 				_refresh_galaxy()
 			else:
 				_refresh_system_ships()
-		elif view == "galaxy" and speed > 0:
-			_refresh_ships()
+		elif _ships_due:
+			_ships_due = false
+			if view == "galaxy":
+				_refresh_ships()
+			else:
+				_refresh_system_ships()
 		if view == "system":
 			_place_planets()
 		if not _held:
@@ -2895,7 +2983,13 @@ func _game_path() -> String:
 	return _lib.world_file(SAVE_FILE) if _lib else ""
 
 
-func _save_game(_always := false) -> String:
+var _save_task := -1
+
+
+# The yearly save writes on a worker thread (the galaxy turned into text is
+# the slow part); every other save waits for it and writes straight away.
+func _save_game(_always := false, in_background := false) -> String:
+	_wait_for_save()
 	if not _have_game:
 		return ""
 	if _save_path.is_empty():
@@ -2916,10 +3010,33 @@ func _save_game(_always := false) -> String:
 	var data := {"version": SAVE_VERSION, "seed": game_seed, "size": size_name, "shape": shape, "day": day, "speed": speed,
 		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships, "log": log_lines, "view": view, "view_star": view_star}
 	DirAccess.make_dir_recursive_absolute(_save_path.get_base_dir())
+	if in_background:
+		_save_task = WorkerThreadPool.add_task(_write_in_background.bind(_save_path, data.duplicate(true)), false, "SOUL-ar save")
+		return ""
 	return _lib.write_json(_save_path, data)
 
 
+func _wait_for_save() -> void:
+	if _save_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_save_task)
+		_save_task = -1
+
+
+func _write_in_background(path: String, data: Dictionary) -> void:
+	var out := FileAccess.open(path, FileAccess.WRITE)
+	if out == null:
+		_save_failed.call_deferred("couldn't write %s (%s)" % [path, error_string(FileAccess.get_open_error())])
+		return
+	out.store_string(JSON.stringify(data))
+	out.close()
+
+
+func _save_failed(problem: String) -> void:
+	push_warning("SOUL-ar: " + problem)
+
+
 func _load_game() -> bool:
+	_wait_for_save()
 	_save_path = _game_path()
 	_have_game = false
 	if _save_path.is_empty() or _lib == null:
@@ -2931,6 +3048,8 @@ func _load_game() -> bool:
 	size_name = got["size"]
 	shape = got["shape"]
 	stars = make_galaxy(game_seed, size_name, shape)
+	_owners_changed()
+	_star_at = PackedVector3Array()
 	var st: Array = got.get("stars", [])
 	if st.size() != stars.size():
 		return false
@@ -2983,6 +3102,7 @@ func _load_game() -> bool:
 		view_star = -1
 	selected = {}
 	_day_t = 0.0
+	_owners_changed()
 	_have_game = true
 	return true
 
