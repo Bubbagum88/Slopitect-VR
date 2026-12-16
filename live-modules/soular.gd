@@ -11,14 +11,24 @@ extends SlopitectModule
 #
 # Step 1 of 4 (design doc "Space 4X game design"): the galaxy, exploring,
 # outposts, colonies, districts, a small monthly economy and rivals that
-# expand. Research, fleets and combat, diplomacy and events come next.
+# expand.
+# Step 2 (trade and orbit): freighters run trade routes between your
+# systems and earn Energy at each end; corvettes guard, raid and bombard;
+# worlds build orbiting defence platforms and a planetary shield; empires
+# can go to war and make peace (the rivals do too). Ships at war that share
+# a system trade fire each day, so freighters passing a hostile system get
+# raided. A bombarded world loses its platforms, then its shield, then its
+# integrity: districts fall to ruin and it makes less. Research, fleets with
+# designs and invasion, diplomacy and events come next.
 #
 # Controls (through controls.gd's actions, only while a game runs):
 #   right trigger ("point")   pick the star, planet you point at (a window
 #                             you point at gets the trigger instead).
 #                             With one of your ships picked, pointing at a
-#                             star sends it there. Picking the picked star
-#                             again opens its system.
+#                             star sends it there; in a system, pointing at
+#                             a planet parks it in orbit (or bombards an
+#                             enemy world, for a corvette). Picking the
+#                             picked star again opens its system.
 #   either grip               hold and move to pan the map; both grips:
 #                             pull apart / together to zoom, twist to turn
 #   A ("right_a")             pause / play
@@ -42,7 +52,8 @@ extends SlopitectModule
 # world or while no game is being played.
 #
 # Signals: started(), stopped(), month_passed(day), system_claimed(star,
-# empire), colony_founded(star, planet, empire), ship_arrived(ship, star).
+# empire), colony_founded(star, planet, empire), ship_arrived(ship, star),
+# war_changed(a, b, at_war), ship_lost(ship, star, by), traded(ship, energy).
 
 signal started()
 signal stopped()
@@ -50,6 +61,9 @@ signal month_passed(day: int)
 signal system_claimed(star: int, empire: int)
 signal colony_founded(star: int, planet: int, empire: int)
 signal ship_arrived(ship: int, star: int)
+signal war_changed(a: int, b: int, at_war: bool)
+signal ship_lost(ship: int, star: int, by: int)
+signal traded(ship: int, energy: float)
 
 const TITLE := "SOUL-ar System"
 const PANEL := "soular"
@@ -65,7 +79,7 @@ const TOP_SIZE := Vector2(1.1, 0.16)
 const WORLD := "soular"
 const SETTINGS_PATH := "user://soular.json"
 const SAVE_FILE := "soular.json"
-const SAVE_VERSION := 1
+const SAVE_VERSION := 2           # 1 (step 1) still opens
 const DEFAULTS := {"size": "small", "shape": "spiral", "climate": "temperate", "color": 0, "sounds": true}
 
 # --- The galaxy ---
@@ -133,11 +147,36 @@ const DISTRICT_COST := {"ore": 40}
 const DISTRICT_DAYS := 20
 const MOON_SLOTS := 2
 const SHIPS := {
-	"surveyor": {"name": "Surveyor", "cost": {"alloy": 30}, "days": 20, "speed": 0.12},
-	"constructor": {"name": "Constructor", "cost": {"alloy": 40}, "days": 30, "speed": 0.09},
-	"colony": {"name": "Colony ship", "cost": {"alloy": 60, "food": 40}, "days": 45, "speed": 0.08},
+	"surveyor": {"name": "Surveyor", "cost": {"alloy": 30}, "days": 20, "speed": 0.12, "hp": 15},
+	"constructor": {"name": "Constructor", "cost": {"alloy": 40}, "days": 30, "speed": 0.09, "hp": 20},
+	"colony": {"name": "Colony ship", "cost": {"alloy": 60, "food": 40}, "days": 45, "speed": 0.08, "hp": 25},
+	"freighter": {"name": "Freighter", "cost": {"alloy": 40}, "days": 20, "speed": 0.1, "hp": 20},
+	"corvette": {"name": "Corvette", "cost": {"alloy": 50}, "days": 30, "speed": 0.14, "hp": 40, "attack": 6},
 }
-const SHIP_ORDER := ["surveyor", "constructor", "colony"]
+const SHIP_ORDER := ["surveyor", "constructor", "colony", "freighter", "corvette"]
+const SHIP_ACTS := ["move", "survey", "outpost", "settle", "trade", "orbit", "bombard", "stop"]
+# Trade: a freighter shuttles between two of your systems (one with a world)
+# and earns Energy at each end: base + per lane hop, more if both are worlds.
+const TRADE_DOCK := 8            # days loading at each end
+const TRADE_BASE := 1.0
+const TRADE_PER_HOP := 0.5
+const TRADE_BOTH_WORLDS := 1.5
+# Orbit defence and bombardment
+const DEFENCES := {
+	"platform": {"name": "Defence platform", "short": "Platform", "cost": {"alloy": 40}, "days": 20},
+	"shield": {"name": "Planetary shield", "short": "Shield", "cost": {"alloy": 60, "energy": 40}, "days": 30},
+}
+const PLATFORM_HP := 30.0
+const PLATFORM_ATTACK := 4.0
+const MAX_PLATFORMS := 4
+const SHIELD_MAX := 60.0
+const SHIELD_REGEN := 4.0        # a day, when not under fire
+const INTEGRITY_HIT := 0.5       # of the damage that gets through
+const INTEGRITY_REGEN := 1.0
+const RUIN_MARKS := [75.0, 50.0, 25.0]   # a district falls each time integrity drops past one
+const SHIP_REPAIR := 2.0         # hp a day in your own system with no enemies there
+const ALERT_DAYS := 5            # a "!" stays on a system this long after a fight
+const PEACE_AFTER := 180         # days before a rival takes peace
 const SURVEY_DAYS := 8
 const OUTPOST_COST := {"alloy": 40}
 const OUTPOST_DAYS := 20
@@ -228,6 +267,11 @@ var _pick_slot := -1            # Build tab: the empty slot being filled
 var _sounds := {}
 var _drone := -1
 var last_sound := ""
+var _alerts := {}               # star -> the last day there was a fight there
+var _shots: Array = []          # today's fire: {star, from {ship|planet}, to {ship|planet}}
+var _beams: MeshInstance3D      # system view: today's fire as lines
+var _route_mesh: MeshInstance3D # galaxy view: your trade routes, dotted
+var _alert_mm: MultiMeshInstance3D  # galaxy view: red rings on systems with a fight
 
 
 func setup() -> String:
@@ -242,8 +286,9 @@ func setup() -> String:
 	register("soular_speed", _speed_command, "game speed: speed 0 (pause), 1, 2 or 4 days a second")
 	register("soular_select", _select_command, "pick something: star (number), optional planet (number in that system), or ship (id); nothing clears the pick")
 	register("soular_view", _view_command, "the map: view galaxy, or view system with star (number)")
-	register("soular_order", _order_command, "order one of your ships: ship (id), act = move (star), survey (star), outpost (star), settle (star, planet), stop")
-	register("soular_build", _build_command, "build at one of your worlds: star, planet, then ship (surveyor, constructor, colony) or slot (number) with district (power, mine, farm, lab, foundry)")
+	register("soular_order", _order_command, "order one of your ships: ship (id), act = move (star), survey (star), outpost (star), settle (star, planet), trade (star: a freighter shuttles between where it is and there), orbit (star, planet), bombard (star, planet: a corvette, at war), stop")
+	register("soular_build", _build_command, "build at one of your worlds: star, planet, then ship (surveyor, constructor, colony, freighter, corvette), slot (number) with district (power, mine, farm, lab, foundry), or defence (platform, shield)")
+	register("soular_war", _war_command, "war and peace with a rival: empire (number, 1 up; soular_status lists them), act = declare or peace")
 	register("soular_star", _star_command, "what you know of a star: star (number): name, kind, owner, lanes, planets (if surveyed)")
 	set_process(false)
 	return ""
@@ -640,6 +685,11 @@ func _res_line(e: int) -> String:
 	return "   ".join(parts)
 
 
+# vrui labels hold at most 40 characters (a longer one breaks the window).
+func _fit(label: String) -> String:
+	return label if label.length() <= 40 else label.left(39) + "…"
+
+
 func _num(v: float) -> String:
 	return str(int(v)) if is_equal_approx(v, roundf(v)) else "%.1f" % v
 
@@ -677,12 +727,23 @@ func _build_outliner() -> String:
 	for ship in _ships_of(0):
 		if shown >= 6:
 			break
-		els.append({"type": "button", "id": "s_%d" % ship["id"], "label": "%s: %s" % [ship["name"], _ship_doing(ship)], "at": [0.0, y], "size": [w, 0.045],
+		els.append({"type": "button", "id": "s_%d" % ship["id"], "label": _fit("%s: %s" % [ship["name"], _ship_doing(ship)]), "at": [0.0, y], "size": [w, 0.045],
 			"color": "accent" if selected.get("ship", -1) == ship["id"] else "button",
 			"action": {"cmd": "soular_select", "ship": ship["id"]}})
 		y -= 0.052
 		shown += 1
 	y -= 0.01
+	var state := []
+	var foes := []
+	for o in empires[0]["war"]:
+		foes.append(empires[o]["name"])
+	if not foes.is_empty():
+		state.append("At war with " + ", ".join(foes))
+	if float(empires[0].get("trade_last", 0.0)) > 0.0 or float(empires[0].get("trade", 0.0)) > 0.0:
+		state.append("Trade: +%s energy last month" % _num(float(empires[0].get("trade_last", 0.0))))
+	if not state.is_empty():
+		els.append({"type": "text", "id": "state", "text": "\n".join(state), "color": "notice" if not foes.is_empty() else "muted", "at": [0.0, y - 0.02], "width": w})
+		y -= 0.05 * state.size()
 	var news := log_lines.slice(maxi(0, log_lines.size() - 3))
 	news.reverse()
 	els.append({"type": "text", "id": "news", "text": "\n".join(news), "color": "muted", "at": [0.0, maxf(y - 0.06, -SIDE_SIZE.y / 2.0 + 0.08)], "width": w})
@@ -700,10 +761,28 @@ func _build_selection() -> String:
 	if selected.has("ship"):
 		var ship := ship_by_id(int(selected["ship"]))
 		if not ship.is_empty():
-			text = "%s (%s)\n%s\nAt %s." % [ship["name"], SHIPS[ship["kind"]]["name"], _ship_doing(ship), stars[ship["at"]]["name"]]
+			text = "%s (%s, hull %d/%d)\n%s\nAt %s." % [ship["name"], SHIPS[ship["kind"]]["name"], int(ceil(ship["hp"])), SHIPS[ship["kind"]]["hp"],
+				_ship_doing(ship), stars[ship["at"]]["name"]]
+			if ship["empire"] != 0:
+				text += "\nOf %s%s." % [empires[ship["empire"]]["name"], " (at war)" if at_war(0, ship["empire"]) else ""]
 			if ship["empire"] == 0:
 				text += "\nPoint at a star to send it there."
 				var here: int = ship["at"]
+				if ship["kind"] == "freighter" and ship["path"].is_empty() and ship["task"] != "trade":
+					var ends := []
+					for o in _owned_stars(0):
+						if _can_trade(ship, o).is_empty():
+							ends.append([find_path(here, o).size(), o])
+					ends.sort()
+					for end in ends.slice(0, 3):
+						var o: int = end[1]
+						buttons.append(["trade_%d" % o, "Trade with %s (+%s energy a trip)" % [stars[o]["name"], _num(trade_value(0, [here, o]))],
+							{"cmd": "soular_order", "ship": ship["id"], "act": "trade", "star": o}, "ok"])
+				if SHIPS[ship["kind"]].has("attack") and ship["path"].is_empty():
+					for p in stars[here]["planets"].size():
+						if _can_bombard(ship, here, p).is_empty() and not (ship["task"] == "bombard" and ship["planet"] == p):
+							buttons.append(["bombard_%d" % p, "Bombard %s" % stars[here]["planets"][p]["name"],
+								{"cmd": "soular_order", "ship": ship["id"], "act": "bombard", "star": here, "planet": p}, "notice"])
 				if ship["kind"] == "constructor" and ship["path"].is_empty() and _can_outpost(0, here).is_empty():
 					buttons.append(["outpost", "Build outpost here (40 alloy)", {"cmd": "soular_order", "ship": ship["id"], "act": "outpost", "star": here}, "ok"])
 				if ship["kind"] == "colony" and ship["path"].is_empty():
@@ -724,10 +803,23 @@ func _build_selection() -> String:
 				", %d moon%s" % [pl["moons"], "" if pl["moons"] == 1 else "s"] if pl["moons"] > 0 else "", int(habitability(0, pl) * 100)]
 			if pl["owner"] >= 0:
 				text += "\nWorld of %s" % empires[pl["owner"]]["name"]
+				text += "\n%s" % _defence_line(pl)
 			buttons.append(["card", "Planet card", {"cmd": "soular_do", "act": "card"}, "accent"])
+			if pl["owner"] > 0 and at_war(0, pl["owner"]):
+				var cv := _idle_warship(0, s)
+				if not cv.is_empty():
+					buttons.append(["bombard", "Send %s to bombard" % cv["name"], {"cmd": "soular_order", "ship": cv["id"], "act": "bombard", "star": s, "planet": p}, "notice"])
+			elif pl["owner"] == 0:
+				var cv := _idle_warship(0, s)
+				if not cv.is_empty():
+					buttons.append(["guard", "Send %s to guard it" % cv["name"], {"cmd": "soular_order", "ship": cv["id"], "act": "orbit", "star": s, "planet": p}, "button"])
+			if pl["owner"] > 0:
+				_war_button(buttons, pl["owner"])
 		else:
 			if view != "system" or view_star != s:
 				buttons.append(["open", "Open system", {"cmd": "soular_view", "view": "system", "star": s}, "accent"])
+			if stars[s]["owner"] > 0 and _known(0, s) > 0:
+				_war_button(buttons, stars[s]["owner"])
 			var known := _known(0, s)
 			if known < 2:
 				var sv := _idle_ship(0, "surveyor", s)
@@ -748,11 +840,39 @@ func _build_selection() -> String:
 	els.append({"type": "text", "id": "info", "text": text, "at": [0.0, y - 0.1], "width": w})
 	y = -0.02
 	for b in buttons.slice(0, 5):
-		els.append({"type": "button", "id": b[0], "label": b[1], "at": [0.0, y], "size": [w, 0.05], "color": b[3], "action": b[2]})
+		els.append({"type": "button", "id": b[0], "label": _fit(b[1]), "at": [0.0, y], "size": [w, 0.05], "color": b[3], "action": b[2]})
 		y -= 0.058
 	var extra := _panel_place(1.4, 0.15, 1.35)
 	extra["scale"] = 1.2
 	return _put_panel(SEL, "Selection", SIDE_SIZE, els, extra)
+
+
+func _war_button(buttons: Array, them: int) -> void:
+	if at_war(0, them):
+		buttons.append(["peace", "Ask %s for peace" % empires[them]["name"], {"cmd": "soular_war", "empire": them, "act": "peace"}, "button"])
+	else:
+		buttons.append(["war", "Declare war on %s" % empires[them]["name"], {"cmd": "soular_war", "empire": them, "act": "declare"}, "notice"])
+
+
+# A warship of e's with nothing to do (parked, not bombarding), nearest s.
+func _idle_warship(e: int, s: int) -> Dictionary:
+	var best := {}
+	var best_d := INF
+	for ship in ships:
+		if ship["empire"] == e and SHIPS[ship["kind"]].has("attack") and ship["path"].is_empty() and ship["task"] in ["", "orbit"]:
+			var d: float = stars[ship["at"]]["pos"].distance_to(stars[s]["pos"])
+			if d < best_d:
+				best_d = d
+				best = ship
+	return best
+
+
+func _defence_line(pl: Dictionary) -> String:
+	var parts := ["Integrity %d%%" % int(round(float(pl.get("integrity", 100.0))))]
+	if float(pl.get("shield_max", 0.0)) > 0.0:
+		parts.append("shield %d/%d" % [int(pl["shield"]), int(pl["shield_max"])])
+	parts.append("%d platform%s" % [platforms_of(pl), "" if platforms_of(pl) == 1 else "s"])
+	return ", ".join(parts)
 
 
 func _star_text(s: int, e: int) -> String:
@@ -875,25 +995,58 @@ func _build_card() -> String:
 		var yard: Dictionary = pl.get("yard", {})
 		els.append({"type": "text", "id": "yard_state", "page": "Shipyard", "at": [0.0, yy], "width": w,
 			"text": "Building %s: %d days left" % [SHIPS[yard["kind"]]["name"], int(ceil(yard["left"]))] if not yard.is_empty() else "The shipyard is free."})
-		yy -= 0.09
+		yy -= 0.08
 		for k in SHIP_ORDER:
-			els.append({"type": "button", "id": "ship_" + k, "page": "Shipyard", "label": "%s (%s, %d days)" % [SHIPS[k]["name"], _cost_text(SHIPS[k]["cost"]), SHIPS[k]["days"]],
-				"at": [0.0, yy], "size": [w * 0.8, 0.055], "color": "button" if not yard.is_empty() else "accent",
+			els.append({"type": "button", "id": "ship_" + k, "page": "Shipyard", "label": _fit("%s (%s, %d days)" % [SHIPS[k]["name"], _cost_text(SHIPS[k]["cost"]), SHIPS[k]["days"]]),
+				"at": [0.0, yy], "size": [w * 0.8, 0.05], "color": "button" if not yard.is_empty() else "accent",
 				"action": {"cmd": "soular_build", "star": s, "planet": p, "ship": k}})
-			yy -= 0.07
+			yy -= 0.06
 	else:
 		els.append({"type": "text", "id": "yard_state", "page": "Shipyard", "at": [0.0, yy], "width": w, "text": "Only your own worlds have a shipyard."})
 	# Fleets: ships in this system
 	var here := []
 	for ship in ships:
 		if ship["at"] == s and ship["path"].is_empty():
-			here.append("%s (%s, %s)" % [ship["name"], SHIPS[ship["kind"]]["name"], empires[ship["empire"]]["name"]])
+			here.append("%s (%s, %s, hull %d)" % [ship["name"], SHIPS[ship["kind"]]["name"], empires[ship["empire"]]["name"], int(ceil(ship["hp"]))])
 	els.append({"type": "text", "id": "fleet", "page": "Fleets", "at": [0.0, top - 0.1], "width": w,
 		"text": "Ships in orbit here:\n" + "\n".join(here) if not here.is_empty() else "No ships here."})
-	var problem := _put_panel(CARD, pl["name"], CARD_SIZE, els, {"pages": ["Overview", "Build", "Shipyard", "Fleets"], "title": pl["name"]})
+	# Defence: platforms, the shield, integrity
+	var dl := [_defence_line(pl) if pl["owner"] >= 0 else "Nobody lives here."]
+	var foes := []
+	for ship in ships:
+		if ship["task"] == "bombard" and ship["star"] == s and ship["planet"] == p and ship["path"].is_empty():
+			foes.append("%s (%s)" % [ship["name"], empires[ship["empire"]]["name"]])
+	if not foes.is_empty():
+		dl.append("Under bombardment by " + ", ".join(foes))
+	var works: Dictionary = pl.get("works", {})
+	if not works.is_empty():
+		dl.append("Orbital works: %s, %d days left" % [DEFENCES[works["kind"]]["name"], int(ceil(works["left"]))])
+	if float(pl.get("integrity", 100.0)) < 100.0:
+		dl.append("A battered world makes less; ruins build nothing.")
+	els.append({"type": "text", "id": "defence", "page": "Defence", "at": [0.0, top - 0.06], "width": w, "text": "\n".join(dl)})
+	if mine:
+		var dy2 := -0.06
+		for k in ["platform", "shield"]:
+			var why := _defence_block(pl, k)
+			els.append({"type": "button", "id": "def_" + k, "page": "Defence", "at": [0.0, dy2], "size": [w * 0.8, 0.055],
+				"label": _fit("%s (%s, %d days)" % [DEFENCES[k]["short"], _cost_text(DEFENCES[k]["cost"]), DEFENCES[k]["days"]] if why.is_empty() else "%s: %s" % [DEFENCES[k]["name"], why]),
+				"color": "accent" if why.is_empty() else "button", "action": {"cmd": "soular_build", "star": s, "planet": p, "defence": k}})
+			dy2 -= 0.07
+	var problem := _put_panel(CARD, pl["name"], CARD_SIZE, els, {"pages": ["Overview", "Build", "Shipyard", "Fleets", "Defence"], "title": pl["name"]})
 	if not problem.is_empty():
 		push_warning("SOUL-ar: " + problem)
 	return problem
+
+
+# Why a defence can't be started now ("" if it can), for the button.
+func _defence_block(pl: Dictionary, kind: String) -> String:
+	if not pl.get("works", {}).is_empty():
+		return "works busy"
+	if kind == "platform" and float(pl.get("platforms", 0.0)) > PLATFORM_HP * (MAX_PLATFORMS - 1):
+		return "%d is the most" % MAX_PLATFORMS
+	if kind == "shield" and float(pl.get("shield_max", 0.0)) > 0.0:
+		return "raised"
+	return ""
 
 
 func _cost_text(cost: Dictionary) -> String:
@@ -1098,16 +1251,20 @@ func _status(_request: Dictionary) -> Dictionary:
 	var worlds := []
 	for c in _colonies_of(0):
 		var pl: Dictionary = stars[c[0]]["planets"][c[1]]
-		worlds.append({"star": c[0], "planet": c[1], "name": pl["name"], "climate": pl["climate"], "slots": pl["slots"], "building": pl.get("building", {}), "yard": pl.get("yard", {})})
+		worlds.append({"star": c[0], "planet": c[1], "name": pl["name"], "climate": pl["climate"], "slots": pl["slots"], "building": pl.get("building", {}), "yard": pl.get("yard", {}),
+			"platforms": platforms_of(pl), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0), "integrity": pl.get("integrity", 100.0), "works": pl.get("works", {})})
 	var my_ships := []
 	for ship in _ships_of(0):
-		my_ships.append({"id": ship["id"], "kind": ship["kind"], "name": ship["name"], "at": ship["at"], "at_name": stars[ship["at"]]["name"], "path": ship["path"], "doing": _ship_doing(ship)})
+		my_ships.append({"id": ship["id"], "kind": ship["kind"], "name": ship["name"], "at": ship["at"], "at_name": stars[ship["at"]]["name"], "path": ship["path"], "doing": _ship_doing(ship),
+			"hp": ship["hp"], "route": ship.get("route", [])})
 	var rivals := []
 	for e in range(1, empires.size()):
-		rivals.append({"name": empires[e]["name"], "systems": _owned_stars(e).size(), "worlds": _colonies_of(e).size(), "met": _known(0, empires[e]["home"]) > 0})
+		rivals.append({"empire": e, "name": empires[e]["name"], "systems": _owned_stars(e).size(), "worlds": _colonies_of(e).size(), "met": _known(0, empires[e]["home"]) > 0,
+			"at_war": at_war(0, e), "war_days": day - int(empires[0]["war"][e]) if at_war(0, e) else 0})
 	return {"ok": true, "game": true, "running": running, "in_world": _bridge != null, "day": day, "date": _date(), "speed": speed, "seed": game_seed,
 		"size": size_name, "shape": shape, "stars": stars.size(), "empire": {"name": you["name"], "climate": you["climate"], "home": you["home"],
-		"resources": you["res"].duplicate(), "income": income_of(0), "systems": _owned_stars(0).duplicate(), "surveyed": _surveyed_count(0)},
+		"resources": you["res"].duplicate(), "income": income_of(0), "systems": _owned_stars(0).duplicate(), "surveyed": _surveyed_count(0),
+		"trade_last_month": you.get("trade_last", 0.0), "trade_this_month": you.get("trade", 0.0)},
 		"worlds": worlds, "ships": my_ships, "rivals": rivals, "selected": selected.duplicate(), "view": view, "view_star": view_star,
 		"news": log_lines.slice(maxi(0, log_lines.size() - 8)), "file": _save_path}
 
@@ -1184,6 +1341,8 @@ func new_game(new_seed: int, size_key: String, shape_key: String, climate: Strin
 	view = "galaxy"
 	view_star = -1
 	_next_ship = 1
+	_alerts.clear()
+	_shots.clear()
 	stars = make_galaxy(new_seed, size_key, shape_key)
 	_owners_changed()
 	_star_at = PackedVector3Array()
@@ -1204,7 +1363,8 @@ func new_game(new_seed: int, size_key: String, shape_key: String, climate: Strin
 		used_names[name_now] = true
 		var known := PackedByteArray()
 		known.resize(stars.size())
-		empires.append({"name": name_now, "color": COLORS[c], "climate": kin, "home": homes[e], "res": START_RES.duplicate(), "ai": e > 0, "known": known})
+		empires.append({"name": name_now, "color": COLORS[c], "climate": kin, "home": homes[e], "res": START_RES.duplicate(), "ai": e > 0, "known": known,
+			"war": {}, "trade": 0.0, "trade_last": 0.0})
 		_make_home(e, homes[e], rng)
 	for e in empires.size():
 		_add_ship(e, "surveyor", empires[e]["home"])
@@ -1308,7 +1468,8 @@ func _planet(planet_name: String, climate: String, size: int, moons: int, phase:
 	var slots := []
 	slots.resize(size * 2 + moons * MOON_SLOTS)
 	slots.fill("")
-	return {"name": planet_name, "climate": climate, "size": size, "moons": moons, "phase": phase, "owner": -1, "slots": slots, "building": {}, "yard": {}}
+	return {"name": planet_name, "climate": climate, "size": size, "moons": moons, "phase": phase, "owner": -1, "slots": slots, "building": {}, "yard": {},
+		"platforms": 0.0, "shield": 0.0, "shield_max": 0.0, "integrity": 100.0, "works": {}, "hit": -1}
 
 
 # Each star to its nearest few (no two lanes crossing), then the pieces joined.
@@ -1418,6 +1579,7 @@ func _make_home(e: int, s: int, rng: RandomNumberGenerator) -> void:
 	var pl: Dictionary = ps[home]
 	pl["owner"] = e
 	pl["capital"] = true
+	pl["platforms"] = PLATFORM_HP  # one platform guards each capital
 	for i in 4:
 		pl["slots"][i] = ["power", "mine", "farm", "foundry"][i]
 	star["owner"] = e
@@ -1544,6 +1706,15 @@ func _ship_doing(ship: Dictionary) -> String:
 		"settle":
 			var pname: String = stars[ship["star"]]["planets"][ship["planet"]]["name"]
 			return "settling %s (%dd)" % [pname, int(ceil(ship["left"]))] if ship["path"].is_empty() else "to settle %s" % pname
+		"trade":
+			var route: Array = ship["route"]
+			var names := "%s - %s" % [stars[route[0]]["name"], stars[route[1]]["name"]]
+			return "trading %s (loading %dd)" % [names, int(ceil(ship["left"]))] if ship["path"].is_empty() else "trading %s" % names
+		"orbit", "bombard":
+			var pname: String = stars[ship["star"]]["planets"][ship["planet"]]["name"]
+			if not ship["path"].is_empty():
+				return "to %s %s" % ["bombard" if t == "bombard" else "orbit", pname]
+			return "bombarding %s" % pname if t == "bombard" else "in orbit of %s" % pname
 	if not ship["path"].is_empty():
 		return "flying to %s" % stars[goal]["name"]
 	return "idle"
@@ -1606,6 +1777,12 @@ func planet_yield(s: int, p: int) -> Dictionary:
 		for r in makes:
 			var v := float(makes[r])
 			out[r] += v * float(mods.get(slot, 1.0)) if v > 0.0 else v
+	var hurt := float(pl.get("integrity", 100.0))
+	if hurt < 100.0:
+		var f := 0.25 + 0.75 * hurt / 100.0  # a battered world makes less
+		for r in out:
+			if out[r] > 0.0:
+				out[r] *= f
 	return out
 
 
@@ -1675,8 +1852,19 @@ func order(ship: Dictionary, act: String, s: int, p := -1) -> String:
 			var why := _can_settle(e, s, p)
 			if not why.is_empty():
 				return why
+		"trade":
+			var why := _can_trade(ship, s)
+			if not why.is_empty():
+				return why
+		"orbit":
+			if p < 0 or p >= stars[s]["planets"].size():
+				return "give the planet to orbit"
+		"bombard":
+			var why := _can_bombard(ship, s, p)
+			if not why.is_empty():
+				return why
 		_:
-			return "\"act\" must be move, survey, outpost, settle or stop"
+			return "\"act\" must be one of %s" % ", ".join(SHIP_ACTS)
 	var path := find_path(ship["at"], s)
 	if path.is_empty() and ship["at"] != s:
 		return "no lanes lead there"
@@ -1684,8 +1872,9 @@ func order(ship: Dictionary, act: String, s: int, p := -1) -> String:
 	ship["prog"] = 0.0
 	ship["task"] = "" if act == "move" else act
 	ship["star"] = s
-	ship["planet"] = p
+	ship["planet"] = p if act in ["settle", "orbit", "bombard"] else -1
 	ship["left"] = 0.0
+	ship["route"] = [ship["at"], s] if act == "trade" else []
 	if ship["kind"] == "surveyor" and act == "move" and _known(e, s) < 2:
 		ship["task"] = "survey"  # a surveyor sent somewhere new surveys it
 	if path.is_empty():
@@ -1727,7 +1916,7 @@ func find_path(from: int, to: int) -> Array:
 func _add_ship(e: int, kind: String, s: int) -> Dictionary:
 	var count := ships.filter(func(x): return x["empire"] == e and x["kind"] == kind).size()
 	var ship := {"id": _next_ship, "kind": kind, "empire": e, "name": "%s %d" % [SHIPS[kind]["name"].get_slice(" ", 0), count + 1], "at": s, "path": [], "prog": 0.0,
-		"task": "", "left": 0.0, "star": s, "planet": -1}
+		"task": "", "left": 0.0, "star": s, "planet": -1, "hp": float(SHIPS[kind]["hp"]), "route": []}
 	_next_ship += 1
 	ships.append(ship)
 	_see(e, s, 1)
@@ -1745,8 +1934,10 @@ func _build_command(request: Dictionary) -> Dictionary:
 		problem = build_ship(0, s, p, String(request["ship"]))
 	elif request.has("slot"):
 		problem = build_district(0, s, p, int(request["slot"]), String(request.get("district", "")))
+	elif request.has("defence"):
+		problem = build_defence(0, s, p, String(request["defence"]))
 	else:
-		problem = "give ship (surveyor, constructor, colony) or slot with district"
+		problem = "give ship (%s), slot with district, or defence (platform, shield)" % ", ".join(SHIP_ORDER)
 	if not problem.is_empty():
 		_sound("deny", 0.5)
 		return {"ok": false, "error": problem}
@@ -1762,7 +1953,9 @@ func build_ship(e: int, s: int, p: int, kind: String) -> String:
 	if pl["owner"] != e:
 		return "that world isn't yours"
 	if not SHIPS.has(kind):
-		return "\"ship\" must be surveyor, constructor or colony"
+		return "\"ship\" must be one of %s" % ", ".join(SHIP_ORDER)
+	if float(pl.get("integrity", 100.0)) <= 0.0:
+		return "this world is in ruins and can't build"
 	if not pl.get("yard", {}).is_empty():
 		return "the shipyard is busy"
 	if not _afford(e, SHIPS[kind]["cost"]):
@@ -1780,6 +1973,8 @@ func build_district(e: int, s: int, p: int, slot: int, kind: String) -> String:
 		return "\"district\" must be one of %s" % ", ".join(DISTRICT_ORDER)
 	if slot < 0 or slot >= pl["slots"].size() or pl["slots"][slot] != "":
 		return "that slot isn't free"
+	if float(pl.get("integrity", 100.0)) <= 0.0:
+		return "this world is in ruins and can't build"
 	if not pl.get("building", {}).is_empty():
 		return "this world is already building"
 	if not _afford(e, DISTRICT_COST):
@@ -1882,8 +2077,10 @@ func advance_days(n: int) -> void:
 
 func _day() -> void:
 	day += 1
+	_shots.clear()
 	for ship in ships.duplicate():
 		_fly(ship)
+	_combat()
 	for e in empires.size():
 		for c in _colonies_of(e):
 			_work_planet(e, c[0], c[1])
@@ -1909,7 +2106,7 @@ func _fly(ship: Dictionary) -> void:
 				_arrive(ship)
 		_ships_due = true  # only the ships move: the stars and lanes stay as they are
 		return
-	if ship["task"] == "":
+	if ship["task"] in ["", "orbit", "bombard"]:
 		return
 	ship["left"] -= 1.0
 	if ship["left"] > 0.0:
@@ -1917,6 +2114,9 @@ func _fly(ship: Dictionary) -> void:
 	var e: int = ship["empire"]
 	var s: int = ship["at"]
 	match ship["task"]:
+		"trade":
+			_deliver(ship)
+			return
 		"survey":
 			_see(e, s, 2)
 			ship["task"] = ""
@@ -1980,6 +2180,11 @@ func _arrive(ship: Dictionary) -> void:
 				ship["left"] = float(OUTPOST_DAYS)
 		"settle":
 			ship["left"] = float(SETTLE_DAYS)
+		"trade":
+			ship["left"] = float(TRADE_DOCK)
+		"bombard":
+			if _can_bombard(ship, s, ship["planet"]) != "":
+				ship["task"] = "orbit"  # peace came on the way: just park there
 	ship_arrived.emit(ship["id"], s)
 	if ship["empire"] == 0:
 		_sound("arrive", 0.4)
@@ -2010,6 +2215,27 @@ func _work_planet(e: int, s: int, p: int) -> void:
 				_news("%s launched at %s." % [ship["name"], pl["name"]], true)
 		if e == 0 and selected.get("planet", -1) == p and selected.get("star", -1) == s:
 			_due(CARD)
+	var w: Dictionary = pl.get("works", {})
+	if not w.is_empty():
+		w["left"] -= 1.0
+		if w["left"] <= 0.0:
+			pl["works"] = {}
+			if w["kind"] == "platform":
+				pl["platforms"] = float(pl.get("platforms", 0.0)) + PLATFORM_HP
+			else:
+				pl["shield_max"] = SHIELD_MAX
+				pl["shield"] = SHIELD_MAX
+			_map_due = true
+			if e == 0:
+				_news("%s finished over %s." % [DEFENCES[w["kind"]]["name"], pl["name"]])
+		if e == 0 and selected.get("planet", -1) == p and selected.get("star", -1) == s:
+			_due(CARD)
+	# Mending when nobody fired on it today
+	if int(pl.get("hit", -1)) != day:
+		if float(pl.get("shield", 0.0)) < float(pl.get("shield_max", 0.0)):
+			pl["shield"] = minf(float(pl["shield_max"]), float(pl["shield"]) + SHIELD_REGEN)
+		if float(pl.get("integrity", 100.0)) < 100.0:
+			pl["integrity"] = minf(100.0, float(pl["integrity"]) + INTEGRITY_REGEN)
 
 
 func _month() -> void:
@@ -2017,6 +2243,8 @@ func _month() -> void:
 		var inc := income_of(e)
 		for r in RES:
 			empires[e]["res"][r] = maxf(0.0, float(empires[e]["res"][r]) + float(inc[r]))
+		empires[e]["trade_last"] = float(empires[e].get("trade", 0.0))
+		empires[e]["trade"] = 0.0
 		if empires[e]["ai"]:
 			_think(e)
 	_due(TOP)
@@ -2050,13 +2278,38 @@ func _think(e: int) -> void:
 				var far := _ai_survey_target(e, ship["at"])
 				if far >= 0:
 					order(ship, "survey", far)
+			elif ship["kind"] == "freighter":
+				var other := _ai_trade_target(e, ship["at"])
+				if other >= 0:
+					order(ship, "trade", other)
+				elif stars[ship["at"]]["owner"] != e:
+					order(ship, "move", home)
+	_ai_war(e, home, cap)
 	if cap >= 0:
 		var pl: Dictionary = stars[home]["planets"][cap]
+		var owned := _owned_stars(e).size()
+		var warships: int = have.get("corvette", 0)
+		var want_war := mini(6, 1 + _colonies_of(e).size()) + (2 if not empires[e]["war"].is_empty() else 0)
 		if pl.get("yard", {}).is_empty():
-			if have.get("constructor", 0) == 0 and _owned_stars(e).size() < 14:
-				build_ship(e, home, cap, "constructor")
-			elif have.get("colony", 0) == 0 and not _ai_settle_target(e).is_empty():
-				build_ship(e, home, cap, "colony")
+			var wants := []
+			if have.get("constructor", 0) == 0 and owned < 14:
+				wants.append("constructor")
+			if have.get("colony", 0) == 0 and not _ai_settle_target(e).is_empty():
+				wants.append("colony")
+			if owned >= 3 and have.get("freighter", 0) < mini(3, owned / 3):
+				wants.append("freighter")
+			if day >= YEAR and warships < want_war and float(empires[e]["res"]["alloy"]) >= 70.0:
+				wants.insert(0 if not empires[e]["war"].is_empty() else wants.size(), "corvette")
+			if not wants.is_empty():
+				# Not the same kind twice running while something else is wanted.
+				var pick: String = wants[1] if wants.size() > 1 and wants[0] == empires[e].get("last_built", "") else wants[0]
+				if build_ship(e, home, cap, pick).is_empty():
+					empires[e]["last_built"] = pick
+		if pl.get("works", {}).is_empty() and day >= YEAR and float(empires[e]["res"]["alloy"]) >= 120.0:
+			if float(pl.get("shield_max", 0.0)) <= 0.0:
+				build_defence(e, home, cap, "shield")
+			elif float(pl.get("platforms", 0.0)) < PLATFORM_HP * 2.0:
+				build_defence(e, home, cap, "platform")
 	for c in _colonies_of(e):
 		var pl: Dictionary = stars[c[0]]["planets"][c[1]]
 		if pl.get("building", {}).is_empty() and float(empires[e]["res"]["ore"]) >= 80.0:
@@ -2111,6 +2364,394 @@ func _ai_survey_target(e: int, near: int) -> int:
 			if d < best_d:
 				best_d = d
 				best = s
+	return best
+
+
+# --- Trade -----------------------------------------------------------------------------
+
+# A system where a freighter can trade: one you hold. "" or why not.
+func _can_trade(ship: Dictionary, s: int) -> String:
+	var e: int = ship["empire"]
+	if ship["kind"] != "freighter":
+		return "only freighters trade"
+	if stars[s]["owner"] != e or stars[ship["at"]]["owner"] != e:
+		return "a trade route runs between two of your systems (start it from one)"
+	if s == ship["at"]:
+		return "pick another of your systems for the far end"
+	if not (_has_world(e, s) or _has_world(e, ship["at"])):
+		return "one end of a route needs one of your worlds"
+	if find_path(ship["at"], s).is_empty():
+		return "no lanes lead there"
+	return ""
+
+
+func _has_world(e: int, s: int) -> bool:
+	for pl in stars[s]["planets"]:
+		if pl["owner"] == e:
+			return true
+	return false
+
+
+# What a delivery at either end of a route earns.
+func trade_value(e: int, route: Array) -> float:
+	if route.size() != 2:
+		return 0.0
+	var hops := find_path(route[0], route[1]).size()
+	var v := TRADE_BASE + TRADE_PER_HOP * hops
+	if _has_world(e, route[0]) and _has_world(e, route[1]):
+		v *= TRADE_BOTH_WORLDS
+	return v
+
+
+# Loaded: pay for the goods and set off for the other end.
+func _deliver(ship: Dictionary) -> void:
+	var e: int = ship["empire"]
+	var route: Array = ship["route"]
+	if route.size() != 2 or stars[route[0]]["owner"] != e or stars[route[1]]["owner"] != e:
+		ship["task"] = ""
+		ship["route"] = []
+		if e == 0:
+			_news("%s's trade route is lost: an end is no longer ours." % ship["name"])
+			_due(SEL)
+			_due(OUT)
+		return
+	var v := trade_value(e, route)
+	empires[e]["res"]["energy"] = float(empires[e]["res"]["energy"]) + v
+	empires[e]["trade"] = float(empires[e].get("trade", 0.0)) + v
+	traded.emit(ship["id"], v)
+	var to: int = route[1] if ship["at"] == route[0] else route[0]
+	ship["path"] = find_path(ship["at"], to)
+	ship["prog"] = 0.0
+	ship["star"] = to
+	if e == 0:
+		_due(TOP)
+		_due(SEL)
+
+
+# --- War and peace -----------------------------------------------------------------------
+
+func at_war(a: int, b: int) -> bool:
+	return a != b and a >= 0 and b >= 0 and empires[a]["war"].has(b)
+
+
+func declare_war(a: int, b: int) -> String:
+	if a == b or b < 0 or b >= empires.size():
+		return "no such empire"
+	if at_war(a, b):
+		return "already at war"
+	empires[a]["war"][b] = day
+	empires[b]["war"][a] = day
+	war_changed.emit(a, b, true)
+	if a == 0 or b == 0:
+		var them := b if a == 0 else a
+		_news("War with %s!" % empires[them]["name"] if a == 0 else "%s declares war on us!" % empires[them]["name"], true)
+	_map_due = true
+	_due(OUT)
+	_due(SEL)
+	return ""
+
+
+# a asks b for peace. Rivals take it once the war is PEACE_AFTER days old.
+func make_peace(a: int, b: int) -> String:
+	if not at_war(a, b):
+		return "not at war"
+	var age: int = day - int(empires[a]["war"][b])
+	if empires[b]["ai"] and age < PEACE_AFTER:
+		return "%s won't talk yet (the war is %d days old; they listen after %d)" % [empires[b]["name"], age, PEACE_AFTER]
+	empires[a]["war"].erase(b)
+	empires[b]["war"].erase(a)
+	for ship in ships:
+		if ship["task"] == "bombard" and ship["empire"] in [a, b] and stars[ship["star"]]["planets"][ship["planet"]]["owner"] in [a, b]:
+			ship["task"] = "orbit"
+	war_changed.emit(a, b, false)
+	if a == 0 or b == 0:
+		_news("Peace with %s." % empires[b if a == 0 else a]["name"], true)
+	_map_due = true
+	_due(OUT)
+	_due(SEL)
+	return ""
+
+
+func _war_command(request: Dictionary) -> Dictionary:
+	if not _have_game:
+		return {"ok": false, "error": "there's no game"}
+	var them := int(request.get("empire", -1))
+	if them <= 0 or them >= empires.size():
+		return {"ok": false, "error": "\"empire\" must be 1 to %d" % (empires.size() - 1)}
+	var act: String = request.get("act", "")
+	var problem: String
+	match act:
+		"declare": problem = declare_war(0, them)
+		"peace": problem = make_peace(0, them)
+		_: problem = "\"act\" must be declare or peace"
+	if not problem.is_empty():
+		_sound("deny", 0.5)
+		return {"ok": false, "error": problem}
+	return {"ok": true, "empire": empires[them]["name"], "at_war": at_war(0, them)}
+
+
+# --- Orbit defence and bombardment ---------------------------------------------------------
+
+func _can_bombard(ship: Dictionary, s: int, p: int) -> String:
+	if not SHIPS[ship["kind"]].has("attack"):
+		return "only warships bombard"
+	if p < 0 or p >= stars[s]["planets"].size():
+		return "give the planet to bombard"
+	var owner: int = stars[s]["planets"][p]["owner"]
+	if owner < 0:
+		return "nobody lives there"
+	if not at_war(ship["empire"], owner):
+		return "you're not at war with %s" % ("yourself" if owner == ship["empire"] else empires[owner]["name"])
+	return ""
+
+
+func build_defence(e: int, s: int, p: int, kind: String) -> String:
+	var pl: Dictionary = stars[s]["planets"][p]
+	if pl["owner"] != e:
+		return "that world isn't yours"
+	if not DEFENCES.has(kind):
+		return "\"defence\" must be platform or shield"
+	if float(pl.get("integrity", 100.0)) <= 0.0:
+		return "this world is in ruins and can't build"
+	if not pl.get("works", {}).is_empty():
+		return "the orbital works are busy"
+	if kind == "platform" and float(pl.get("platforms", 0.0)) > PLATFORM_HP * (MAX_PLATFORMS - 1):
+		return "%d platforms is the most a world can hold" % MAX_PLATFORMS
+	if kind == "shield" and float(pl.get("shield_max", 0.0)) > 0.0:
+		return "this world has its shield"
+	if not _afford(e, DEFENCES[kind]["cost"]):
+		return "not enough: a %s costs %s" % [DEFENCES[kind]["name"].to_lower(), _cost_text(DEFENCES[kind]["cost"])]
+	_pay(e, DEFENCES[kind]["cost"])
+	pl["works"] = {"kind": kind, "left": float(DEFENCES[kind]["days"])}
+	return ""
+
+
+func platforms_of(pl: Dictionary) -> int:
+	return int(ceil(float(pl.get("platforms", 0.0)) / PLATFORM_HP - 0.001))
+
+
+# Is the ship in this system today (parked there, or passing through)?
+func _in_system(ship: Dictionary) -> bool:
+	return ship["path"].is_empty() or float(ship["prog"]) < float(SHIPS[ship["kind"]]["speed"])
+
+
+# A day of fire: in each system where enemies meet, every warship and every
+# world's platforms shoot the weakest enemy ship there (warships first); a
+# bombarding warship with no ship to fight hits its world.
+func _combat() -> void:
+	var by_star := {}
+	for ship in ships:
+		if _in_system(ship):
+			if not by_star.has(ship["at"]):
+				by_star[ship["at"]] = []
+			by_star[ship["at"]].append(ship)
+	var heard := false
+	for s in by_star.keys():
+		var here: Array = by_star[s]
+		var fire := []   # [shooter {ship|planet}, empire, damage]
+		for ship in here:
+			if SHIPS[ship["kind"]].has("attack"):
+				fire.append([{"ship": ship["id"]}, ship["empire"], float(SHIPS[ship["kind"]]["attack"]), ship])
+		var ps: Array = stars[s]["planets"]
+		for p in ps.size():
+			var n := platforms_of(ps[p])
+			if n > 0 and ps[p]["owner"] >= 0:
+				fire.append([{"planet": p}, ps[p]["owner"], PLATFORM_ATTACK * n, null])
+		var fought := false
+		var hit_ships := {}
+		for f in fire:
+			var e: int = f[1]
+			var target := _weakest_enemy(here, e)
+			if not target.is_empty():
+				target["hp"] = float(target["hp"]) - float(f[2])
+				_shots.append({"star": s, "from": f[0], "to": {"ship": target["id"]}})
+				hit_ships[target["id"]] = e
+				fought = true
+				if float(target["hp"]) <= 0.0:
+					here.erase(target)
+					_lose_ship(target, e)
+			elif f[3] != null and f[3]["task"] == "bombard" and f[3]["path"].is_empty() and _can_bombard(f[3], s, f[3]["planet"]).is_empty():
+				_bombard(f[3], float(f[2]))
+				fought = true
+		if fought:
+			_alerts[s] = day
+			_map_due = true
+			if not heard and (s == view_star or here.any(func(x): return x["empire"] == 0) or _has_world(0, s)):
+				heard = true
+				_sound("zap", 0.35 if s == view_star else 0.2)
+		# Mending: a ship nobody shot at, in its own system, with no enemy there.
+		for ship in here:
+			if not hit_ships.has(ship["id"]) and stars[s]["owner"] == ship["empire"] and float(ship["hp"]) < float(SHIPS[ship["kind"]]["hp"]) \
+					and _weakest_enemy(here, ship["empire"]).is_empty():
+				ship["hp"] = minf(float(SHIPS[ship["kind"]]["hp"]), float(ship["hp"]) + SHIP_REPAIR)
+
+
+# Of the ships here at war with e: the warship with least hull, else any ship.
+func _weakest_enemy(here: Array, e: int) -> Dictionary:
+	var best := {}
+	var best_key := INF
+	for ship in here:
+		if not at_war(e, ship["empire"]):
+			continue
+		var key := float(ship["hp"]) + (0.0 if SHIPS[ship["kind"]].has("attack") else 1000.0)
+		if key < best_key:
+			best_key = key
+			best = ship
+	return best
+
+
+func _lose_ship(ship: Dictionary, by: int) -> void:
+	ships.erase(ship)
+	ship_lost.emit(ship["id"], ship["at"], by)
+	_map_due = true
+	if selected.get("ship", -1) == ship["id"]:
+		selected = {"star": ship["at"]}
+	if ship["empire"] == 0:
+		_news("%s was destroyed at %s by %s." % [ship["name"], stars[ship["at"]]["name"], empires[by]["name"]], true)
+		_sound("boom", 0.5)
+	elif by == 0:
+		_news("We destroyed %s's %s at %s." % [empires[ship["empire"]]["name"], SHIPS[ship["kind"]]["name"].to_lower(), stars[ship["at"]]["name"]])
+		_sound("boom", 0.4)
+	_due(SEL)
+	_due(OUT)
+
+
+# Fire from orbit: platforms first, then the shield, then the world itself.
+func _bombard(ship: Dictionary, dmg: float) -> void:
+	var s: int = ship["at"]
+	var p: int = ship["planet"]
+	var pl: Dictionary = stars[s]["planets"][p]
+	var owner: int = pl["owner"]
+	var first := int(pl.get("hit", -1)) < day - 1
+	pl["hit"] = day
+	_shots.append({"star": s, "from": {"ship": ship["id"]}, "to": {"planet": p}})
+	var plat := float(pl.get("platforms", 0.0))
+	if plat > 0.0:
+		var used := minf(plat, dmg)
+		pl["platforms"] = plat - used
+		dmg -= used
+		if platforms_of(pl) < int(ceil(plat / PLATFORM_HP - 0.001)) and (owner == 0 or ship["empire"] == 0):
+			_news("A defence platform over %s is destroyed." % pl["name"])
+	var sh := float(pl.get("shield", 0.0))
+	if dmg > 0.0 and sh > 0.0:
+		var used := minf(sh, dmg)
+		pl["shield"] = sh - used
+		dmg -= used
+		if pl["shield"] <= 0.0 and (owner == 0 or ship["empire"] == 0):
+			_news("The shield over %s is down." % pl["name"], owner == 0)
+	if dmg > 0.0:
+		var before := float(pl.get("integrity", 100.0))
+		var after := maxf(0.0, before - dmg * INTEGRITY_HIT)
+		pl["integrity"] = after
+		for mark in RUIN_MARKS:
+			if before > mark and after <= mark:
+				_ruin_district(pl, owner)
+		if before > 0.0 and after <= 0.0:
+			pl["building"] = {}
+			pl["yard"] = {}
+			pl["works"] = {}
+			if owner == 0 or ship["empire"] == 0:
+				_news("%s lies in ruins." % pl["name"], true)
+	if first and owner == 0:
+		_news("%s is under bombardment by %s!" % [pl["name"], empires[ship["empire"]]["name"]], true)
+	if selected.get("planet", -1) == p and selected.get("star", -1) == s:
+		_due(CARD)
+
+
+func _ruin_district(pl: Dictionary, owner: int) -> void:
+	for i in range(pl["slots"].size() - 1, -1, -1):
+		if pl["slots"][i] != "":
+			if owner == 0:
+				_news("Bombs wreck the %s district on %s." % [DISTRICTS[pl["slots"][i]]["name"], pl["name"]])
+			pl["slots"][i] = ""
+			return
+
+
+# --- The rivals at war --------------------------------------------------------------------------
+
+# Once a year each rival looks for a weaker neighbour to fight, and every
+# month sends its warships: at war, to bombard the nearest enemy world (or
+# to defend its own); at peace, to orbit its capital.
+func _ai_war(e: int, home: int, cap: int) -> void:
+	var mine: Array = _ships_of(e).filter(func(x): return SHIPS[x["kind"]].has("attack"))
+	for o in empires[e]["war"].keys():
+		var age: int = day - int(empires[e]["war"][o])
+		if age >= 2 * YEAR or (mine.is_empty() and age >= PEACE_AFTER):
+			make_peace(e, o)
+	if empires[e]["war"].is_empty() and day >= 2 * YEAR and (day / MONTH + e) % 12 == 0 and mine.size() >= 3:
+		var best := -1
+		var best_n := 1 << 30
+		for o in _neighbours(e):
+			var n := _ships_of(o).filter(func(x): return SHIPS[x["kind"]].has("attack")).size()
+			if mine.size() >= n + 2 and n < best_n:
+				best = o
+				best_n = n
+		if best >= 0:
+			declare_war(e, best)
+	for ship in mine:
+		if not ship["path"].is_empty():
+			continue
+		var goal := []
+		if not empires[e]["war"].is_empty():
+			goal = _ai_defend_target(e)
+			if goal.is_empty():
+				goal = _ai_bombard_target(e, ship["at"])
+			if not goal.is_empty() and stars[goal[0]]["planets"][goal[1]]["owner"] != e:
+				if ship["task"] != "bombard" or ship["star"] != goal[0] or ship["planet"] != goal[1]:
+					order(ship, "bombard", goal[0], goal[1])
+				continue
+		elif cap >= 0:
+			goal = [home, cap]
+		if not goal.is_empty() and (ship["task"] != "orbit" or ship["star"] != goal[0] or ship["planet"] != goal[1]):
+			order(ship, "orbit", goal[0], goal[1])
+
+
+# Empires whose systems touch e's.
+func _neighbours(e: int) -> Array:
+	var out := []
+	for s in _owned_stars(e):
+		for o in stars[s]["lanes"]:
+			var them: int = stars[o]["owner"]
+			if them >= 0 and them != e and not out.has(them):
+				out.append(them)
+	return out
+
+
+# One of e's worlds that an enemy is bombarding now, as [star, planet].
+func _ai_defend_target(e: int) -> Array:
+	for ship in ships:
+		if ship["task"] == "bombard" and at_war(e, ship["empire"]) and stars[ship["star"]]["planets"][ship["planet"]]["owner"] == e:
+			return [ship["star"], ship["planet"]]
+	return []
+
+
+func _ai_bombard_target(e: int, near: int) -> Array:
+	var best := []
+	var best_d := INF
+	for o in empires[e]["war"].keys():
+		for c in _colonies_of(o):
+			if float(stars[c[0]]["planets"][c[1]].get("integrity", 100.0)) <= 0.0:
+				continue
+			var d: float = stars[c[0]]["pos"].distance_to(stars[near]["pos"])
+			if d < best_d:
+				best_d = d
+				best = c
+	return best
+
+
+func _ai_trade_target(e: int, at: int) -> int:
+	if stars[at]["owner"] != e:
+		return -1
+	var best := -1
+	var best_n := -1
+	for s in _owned_stars(e):
+		if s == at:
+			continue
+		var n := find_path(at, s).size()
+		var taken := ships.any(func(x): return x["empire"] == e and x["task"] == "trade" and x["route"].has(s) and x["route"].has(at))
+		if not taken and n > best_n and n <= 4 and (_has_world(e, s) or _has_world(e, at)):
+			best_n = n
+			best = s
 	return best
 
 
@@ -2334,6 +2975,9 @@ func _rebuild_map() -> void:
 	_hex_mm = null
 	_ship_mm = null
 	_lanes_mesh = null
+	_route_mesh = null
+	_alert_mm = null
+	_beams = null
 	_planet_nodes.clear()
 	_sys_ships.clear()
 	_hover = {}
@@ -2432,6 +3076,24 @@ func _make_galaxy() -> void:
 	_ship_mm.multimesh = sm
 	_ship_mm.material_override = _holo_material(1.3)
 	_galaxy_node.add_child(_ship_mm)
+	# Trade routes (dotted) and the threat rings
+	_route_mesh = MeshInstance3D.new()
+	_route_mesh.material_override = _holo_material(1.2)
+	_galaxy_node.add_child(_route_mesh)
+	_alert_mm = MultiMeshInstance3D.new()
+	var am := MultiMesh.new()
+	am.transform_format = MultiMesh.TRANSFORM_3D
+	am.use_colors = true
+	var ring := TorusMesh.new()
+	ring.inner_radius = 0.8
+	ring.outer_radius = 1.0
+	ring.rings = 20
+	ring.ring_segments = 4
+	am.mesh = ring
+	am.instance_count = 0
+	_alert_mm.multimesh = am
+	_alert_mm.material_override = _holo_material(1.6)
+	_galaxy_node.add_child(_alert_mm)
 	_refresh_galaxy()
 
 
@@ -2487,7 +3149,67 @@ func _refresh_galaxy() -> void:
 		arrays[Mesh.ARRAY_COLOR] = cols
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
 	_lanes_mesh.mesh = mesh
+	_refresh_routes()
+	_refresh_alerts()
 	_refresh_ships()
+
+
+# Your freighters' routes as dotted gold lines; rivals' you can see, dimmer.
+func _refresh_routes() -> void:
+	if _route_mesh == null:
+		return
+	var pts := PackedVector3Array()
+	var cols := PackedColorArray()
+	var drawn := {}
+	for ship in ships:
+		var route: Array = ship.get("route", [])
+		if ship["task"] != "trade" or route.size() != 2:
+			continue
+		var e: int = ship["empire"]
+		if e != 0 and (_known(0, route[0]) == 0 or _known(0, route[1]) == 0):
+			continue
+		var key := "%d:%d:%d" % [e, mini(route[0], route[1]), maxi(route[0], route[1])]
+		if drawn.has(key):
+			continue
+		drawn[key] = true
+		var c: Color = Color(1.0, 0.8, 0.3) if e == 0 else empires[e]["color"] * 0.5
+		var at: int = route[0]
+		for nxt in find_path(route[0], route[1]):
+			var a := _star_local(at) + Vector3(0, 0.004, 0)
+			var b := _star_local(nxt) + Vector3(0, 0.004, 0)
+			var dashes := maxi(2, int(a.distance_to(b) / 0.02))
+			for i in dashes:
+				pts.append(a.lerp(b, (i + 0.15) / dashes))
+				pts.append(a.lerp(b, (i + 0.6) / dashes))
+				cols.append(c)
+				cols.append(c)
+			at = nxt
+	var mesh := ArrayMesh.new()
+	if not pts.is_empty():
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = pts
+		arrays[Mesh.ARRAY_COLOR] = cols
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+	_route_mesh.mesh = mesh
+
+
+# A red ring on each system you can see where there was a fight lately.
+func _refresh_alerts() -> void:
+	if _alert_mm == null:
+		return
+	var hot := []
+	for s in _alerts.keys():
+		if day - int(_alerts[s]) > ALERT_DAYS:
+			_alerts.erase(s)
+		elif _known(0, s) > 0:
+			hot.append(s)
+	var mm := _alert_mm.multimesh
+	mm.instance_count = hot.size()
+	for i in hot.size():
+		var fade := 1.0 - float(day - int(_alerts[hot[i]])) / float(ALERT_DAYS + 1)
+		mm.set_instance_transform(i, Transform3D(Basis().scaled(Vector3(0.04, 0.004, 0.04)), _star_local(hot[i]) + Vector3(0, 0.002, 0)))
+		mm.set_instance_color(i, Color(1.0, 0.25, 0.2) * (0.4 + 0.6 * fade))
 
 
 func _ship_spot(ship: Dictionary) -> Array:
@@ -2512,6 +3234,8 @@ func _refresh_ships() -> void:
 		var spot := _ship_spot(seen[i])
 		var dir: Vector3 = spot[1]
 		var basis := Basis.looking_at(dir, Vector3.UP) * Basis(Vector3.RIGHT, -PI / 2.0)
+		if SHIPS[seen[i]["kind"]].has("attack"):
+			basis = basis.scaled(Vector3.ONE * 1.5)  # warships stand out
 		mm.set_instance_transform(i, Transform3D(basis, spot[0]))
 		mm.set_instance_color(i, empires[seen[i]["empire"]]["color"])
 
@@ -2604,10 +3328,30 @@ func _make_system() -> void:
 			badge.material_override = bmat
 			badge.position = Vector3(0, -bm.radius - 0.006, 0)
 			node.add_child(badge)
-		_planet_nodes.append({"node": node, "moons": moons, "orbit_r": r, "phase": float(pl["phase"]), "speed": 0.02 / maxf(r, 0.05), "radius": bm.radius})
+		var shield := MeshInstance3D.new()
+		var sh := SphereMesh.new()
+		sh.radius = bm.radius + 0.01
+		sh.height = sh.radius * 2.0
+		sh.radial_segments = 16
+		sh.rings = 8
+		shield.mesh = sh
+		var shm := StandardMaterial3D.new()
+		shm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		shm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		shm.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		shm.albedo_color = Color(0.3, 0.7, 1.0, 0.0)
+		shield.material_override = shm
+		shield.visible = false
+		node.add_child(shield)
+		_planet_nodes.append({"node": node, "moons": moons, "orbit_r": r, "phase": float(pl["phase"]), "speed": 0.02 / maxf(r, 0.05), "radius": bm.radius,
+			"shield": shield})
 	if star["owner"] >= 0:
 		var claim := _orbit_line(0.075, empires[star["owner"]]["color"])
 		_system_node.add_child(claim)
+	_beams = MeshInstance3D.new()
+	_beams.mesh = ImmediateMesh.new()
+	_beams.material_override = _holo_material(1.8)
+	_system_node.add_child(_beams)
 	_refresh_system_ships()
 	_place_planets()
 
@@ -2670,6 +3414,19 @@ func _refresh_system_ships() -> void:
 		node.material_override = m
 		_system_node.add_child(node)
 		_sys_ships.append({"node": node, "ship": ship["id"], "phase": float(ship["id"]) * 2.1})
+	# Defence platforms: small blocks circling their world
+	if _known(0, view_star) == 2:
+		var ps: Array = stars[view_star]["planets"]
+		for p in mini(ps.size(), _planet_nodes.size()):
+			var n := platforms_of(ps[p])
+			for k in n:
+				var block := MeshInstance3D.new()
+				var bx := BoxMesh.new()
+				bx.size = Vector3(0.008, 0.004, 0.008)
+				block.mesh = bx
+				block.material_override = _mat(empires[ps[p]["owner"]]["color"] if ps[p]["owner"] >= 0 else Color.GRAY, 0.6)
+				_system_node.add_child(block)
+				_sys_ships.append({"node": block, "platform": p, "k": k, "n": n})
 	_place_planets()
 
 
@@ -2684,19 +3441,82 @@ func _place_planets() -> void:
 		for m in moons.size():
 			var ma := t * 0.15 + m * TAU / maxf(1, moons.size())
 			moons[m].position = Vector3(cos(ma), 0.0, sin(ma)) * (e["radius"] + 0.018)
+	var spots := {}
 	for entry in _sys_ships:
+		if entry.has("platform"):
+			var pe: Dictionary = _planet_nodes[entry["platform"]]
+			var pa: float = t * 0.3 + TAU * entry["k"] / float(entry["n"])
+			entry["node"].position = pe["node"].position + Vector3(cos(pa), 0.004, sin(pa)) * (pe["radius"] + 0.02)
+			continue
 		var ship := ship_by_id(entry["ship"])
 		if ship.is_empty():
 			continue
 		var center := Vector3.ZERO
 		var r := 0.085
-		if ship["task"] == "settle" and ship["planet"] >= 0 and ship["planet"] < _planet_nodes.size():
+		if ship["planet"] >= 0 and ship["planet"] < _planet_nodes.size() and ship["star"] == view_star:
 			center = _planet_nodes[ship["planet"]]["node"].position
 			r = _planet_nodes[ship["planet"]]["radius"] + 0.03
 		var a: float = entry["phase"] + t * 0.12
 		var pos := center + Vector3(cos(a), 0.01, sin(a)) * r
 		var dir := Vector3(-sin(a), 0, cos(a))
 		entry["node"].transform = Transform3D(Basis.looking_at(dir, Vector3.UP) * Basis(Vector3.RIGHT, -PI / 2.0), pos)
+		spots[ship["id"]] = pos
+	if view_star < 0 or view_star >= stars.size():
+		return
+	var ps: Array = stars[view_star]["planets"] if _known(0, view_star) == 2 else []
+	for p in mini(ps.size(), _planet_nodes.size()):
+		var shield: MeshInstance3D = _planet_nodes[p]["shield"]
+		var left := float(ps[p].get("shield", 0.0))
+		shield.visible = left > 0.0
+		if left > 0.0:
+			(shield.material_override as StandardMaterial3D).albedo_color.a = 0.12 + 0.25 * left / maxf(1.0, float(ps[p]["shield_max"]))
+	_draw_beams(spots, t)
+
+
+# Today's fire in this system, as flickering lines (red from attackers at
+# a world, the shooter's colour between ships).
+func _draw_beams(spots: Dictionary, t: float) -> void:
+	if _beams == null:
+		return
+	var im := _beams.mesh as ImmediateMesh
+	im.clear_surfaces()
+	if fmod(t * 5.0, 1.0) > 0.6:
+		return
+	var lines := []
+	for shot in _shots:
+		if shot["star"] != view_star:
+			continue
+		var a = _shot_spot(shot["from"], spots)
+		var b = _shot_spot(shot["to"], spots)
+		if a == null or b == null:
+			continue
+		var c := Color(1.0, 0.3, 0.2)
+		if shot["from"].has("ship"):
+			var ship := ship_by_id(shot["from"]["ship"])
+			if not ship.is_empty() and not shot["to"].has("planet"):
+				c = empires[ship["empire"]]["color"]
+		elif shot["from"].has("planet"):
+			var owner: int = stars[view_star]["planets"][shot["from"]["planet"]]["owner"]
+			c = empires[owner]["color"] if owner >= 0 else c
+		lines.append([a, b, c])
+	if lines.is_empty():
+		return
+	im.surface_begin(Mesh.PRIMITIVE_LINES)
+	for l in lines:
+		im.surface_set_color(l[2])
+		im.surface_add_vertex(l[0])
+		im.surface_set_color(l[2])
+		im.surface_add_vertex(l[1])
+	im.surface_end()
+
+
+func _shot_spot(what: Dictionary, spots: Dictionary):
+	if what.has("ship"):
+		return spots.get(what["ship"])
+	var p := int(what.get("planet", -1))
+	if p >= 0 and p < _planet_nodes.size():
+		return _planet_nodes[p]["node"].position
+	return null
 
 
 func _apply_view_transform() -> void:
@@ -2801,6 +3621,14 @@ func _tap() -> void:
 		var ship := ship_by_id(int(selected["ship"]))
 		if not ship.is_empty() and ship["empire"] == 0 and hit["star"] != ship["at"]:
 			_order_command({"ship": ship["id"], "act": "move", "star": hit["star"]})
+			return
+	# In a system, one of your ships picked and a planet pointed at: park it in
+	# orbit there, or bombard it if it's an enemy world and the ship is armed.
+	if view == "system" and selected.has("ship") and hit.has("planet"):
+		var ship := ship_by_id(int(selected["ship"]))
+		if not ship.is_empty() and ship["empire"] == 0:
+			var act := "bombard" if _can_bombard(ship, hit["star"], hit["planet"]).is_empty() else "orbit"
+			_order_command({"ship": ship["id"], "act": act, "star": hit["star"], "planet": hit["planet"]})
 			return
 	if view == "galaxy" and selected.get("star", -1) == hit["star"] and not selected.has("planet") and _known(0, hit["star"]) > 0:
 		set_view("system", hit["star"])
@@ -2998,17 +3826,22 @@ func _save_game(_always := false, in_background := false) -> String:
 		return "no place to save"
 	var es := []
 	for e in empires:
+		var wars := []
+		for o in e["war"]:
+			wars.append([o, e["war"][o]])
 		es.append({"name": e["name"], "color": e["color"].to_html(false), "climate": e["climate"], "home": e["home"], "res": e["res"], "ai": e["ai"],
-			"known": Marshalls.raw_to_base64(e["known"])})
+			"known": Marshalls.raw_to_base64(e["known"]), "war": wars, "trade": e.get("trade", 0.0), "trade_last": e.get("trade_last", 0.0)})
 	var st := []
 	for s in stars.size():
 		var ps := []
 		for pl in stars[s]["planets"]:
 			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"],
-				"building": pl.get("building", {}), "yard": pl.get("yard", {}), "capital": pl.get("capital", false)})
+				"building": pl.get("building", {}), "yard": pl.get("yard", {}), "capital": pl.get("capital", false),
+				"platforms": pl.get("platforms", 0.0), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0),
+				"integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}), "hit": pl.get("hit", -1)})
 		st.append({"owner": stars[s]["owner"], "anomaly": stars[s]["anomaly"], "planets": ps})
 	var data := {"version": SAVE_VERSION, "seed": game_seed, "size": size_name, "shape": shape, "day": day, "speed": speed,
-		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships, "log": log_lines, "view": view, "view_star": view_star}
+		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships, "log": log_lines, "view": view, "view_star": view_star, "alerts": _alerts}
 	DirAccess.make_dir_recursive_absolute(_save_path.get_base_dir())
 	if in_background:
 		_save_task = WorkerThreadPool.add_task(_write_in_background.bind(_save_path, data.duplicate(true)), false, "SOUL-ar save")
@@ -3042,7 +3875,7 @@ func _load_game() -> bool:
 	if _save_path.is_empty() or _lib == null:
 		return false
 	var got = _lib.read_json(_save_path)
-	if typeof(got) != TYPE_DICTIONARY or int(got.get("version", 0)) != SAVE_VERSION or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
+	if typeof(got) != TYPE_DICTIONARY or not int(got.get("version", 0)) in [1, SAVE_VERSION] or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
 		return false
 	game_seed = int(got["seed"])
 	size_name = got["size"]
@@ -3068,6 +3901,10 @@ func _load_game() -> bool:
 			pl["yard"] = d.get("yard", {})
 			if d.get("capital", false):
 				pl["capital"] = true
+			for k in ["platforms", "shield", "shield_max", "integrity"]:
+				pl[k] = float(d.get(k, pl[k]))
+			pl["works"] = d.get("works", {})
+			pl["hit"] = int(d.get("hit", -1))
 			ps.append(pl)
 		stars[s]["planets"] = ps
 	empires.clear()
@@ -3078,7 +3915,11 @@ func _load_game() -> bool:
 		var res := {}
 		for r in RES:
 			res[r] = float(e["res"].get(r, 0.0))
-		empires.append({"name": e["name"], "color": Color(e["color"]), "climate": e["climate"], "home": int(e["home"]), "res": res, "ai": bool(e["ai"]), "known": known})
+		var wars := {}
+		for w in e.get("war", []):
+			wars[int(w[0])] = int(w[1])
+		empires.append({"name": e["name"], "color": Color(e["color"]), "climate": e["climate"], "home": int(e["home"]), "res": res, "ai": bool(e["ai"]), "known": known,
+			"war": wars, "trade": float(e.get("trade", 0.0)), "trade_last": float(e.get("trade_last", 0.0))})
 	if empires.is_empty():
 		return false
 	ships.clear()
@@ -3090,6 +3931,13 @@ func _load_game() -> bool:
 		ship["path"] = path
 		ship["prog"] = float(s.get("prog", 0.0))
 		ship["left"] = float(s.get("left", 0.0))
+		if not SHIPS.has(ship.get("kind", "")):
+			continue
+		ship["hp"] = float(s.get("hp", SHIPS[ship["kind"]]["hp"]))
+		var route := []
+		for r in s.get("route", []):
+			route.append(int(r))
+		ship["route"] = route
 		ships.append(ship)
 	day = int(got.get("day", 0))
 	speed = int(got.get("speed", 1)) if int(got.get("speed", 1)) in SPEEDS else 1
@@ -3100,6 +3948,12 @@ func _load_game() -> bool:
 	if view == "system" and (view_star < 0 or view_star >= stars.size()):
 		view = "galaxy"
 		view_star = -1
+	_alerts.clear()
+	var al = got.get("alerts", {})
+	if typeof(al) == TYPE_DICTIONARY:
+		for k in al:
+			_alerts[int(k)] = int(al[k])
+	_shots.clear()
 	selected = {}
 	_day_t = 0.0
 	_owners_changed()
@@ -3125,6 +3979,8 @@ func _make_sounds() -> void:
 	_sounds["arrive"] = _tone([523.0, 784.0], 0.22, 10.0, 0.3)
 	_sounds["chime"] = _tone([784.0, 1175.0, 1568.0], 0.6, 5.0, 0.3)
 	_sounds["deny"] = _tone([220.0, 185.0], 0.18, 14.0, 0.35)
+	_sounds["zap"] = _tone([1400.0, 1000.0, 700.0], 0.12, 20.0, 0.25)
+	_sounds["boom"] = _rumble(0.7, 5.0, 0.5)
 	_sounds["drone"] = _drone_wave()
 
 
@@ -3141,6 +3997,27 @@ func _tone(notes: Array, seconds: float, decay: float, volume: float) -> AudioSt
 		var local := (i - n * step) / rate
 		var v := sin(TAU * float(notes[n]) * t) * exp(-decay * local) * minf(1.0, local / 0.004)
 		v *= minf(1.0, (seconds - t) / 0.01)
+		data.encode_s16(i * 2, clampi(int(v * volume * 32000.0), -32768, 32767))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = data
+	return wav
+
+
+# A low noise burst (a ship breaking up): filtered noise, fading out.
+func _rumble(seconds: float, decay: float, volume: float) -> AudioStreamWAV:
+	var rate := 22050
+	var count := int(rate * seconds)
+	var data := PackedByteArray()
+	data.resize(count * 2)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 99
+	var low := 0.0
+	for i in count:
+		var t := float(i) / rate
+		low += (rng.randf_range(-1.0, 1.0) - low) * 0.08
+		var v := (low * 2.5 + sin(TAU * 48.0 * t) * 0.4) * exp(-decay * t) * minf(1.0, t / 0.005)
 		data.encode_s16(i * 2, clampi(int(v * volume * 32000.0), -32768, 32767))
 	var wav := AudioStreamWAV.new()
 	wav.format = AudioStreamWAV.FORMAT_16_BITS
