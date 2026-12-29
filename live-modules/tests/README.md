@@ -13,7 +13,7 @@ The modules each test loads, in order (the order matters: some load lib last on 
 | `zz_agent_settings.gd` | `agent_settings zz_agent_settings` |
 | `zz_agent_tuning.gd` | `lib agent_tuning zz_agent_tuning` |
 | `zz_aimsg.gd` | `lib aimsg zz_aimsg` |
-| `zz_app_things.gd` | `lib vrui save projects tools inspect textures beatsaber gamecube zz_app_things` (beatsaber and gamecube optional: their checks run only when loaded) |
+| `zz_app_things.gd` | `lib vrui save projects tools inspect textures beatsaber zz_app_things` (beatsaber optional: its checks run only when loaded) |
 | `zz_assets.gd` | `lib assets zz_assets` |
 | `zz_audio.gd` | `audio lib zz_audio` |
 | `zz_avatar.gd` | `controls vrui tts avatar lib zz_avatar` |
@@ -46,7 +46,6 @@ The modules each test loads, in order (the order matters: some load lib last on 
 | `zz_perf.gd` | `lib perf zz_perf` |
 | `zz_fall_respawn.gd` | `lib fall_respawn zz_fall_respawn` |
 | `zz_jump.gd` | `controls jump lib landscape zz_jump` |
-| `zz_gamecube.gd` | `lib vrui gamecube zz_gamecube` (needs the gamecoob extension built: `native/gamecoob/build.sh`; set `GAMECUBE_IPL` to your own dump for the intro checks) |
 | `zz_physics.gd` | `physics lib landscape zz_physics` |
 | `zz_prefabs.gd` | `lib tools prefabs zz_prefabs` |
 | `zz_projects.gd` | `save projects lib zz_projects` |
