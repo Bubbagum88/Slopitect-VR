@@ -300,7 +300,8 @@ func _exit_tree() -> void:
 # pointer_blocked only on a module called "ui"; this one is "vrui", so it
 # asks confirm itself as well.
 func _asking() -> bool:
-	var confirm: SlopitectModule = ctx["modules"].module("confirm")
+	# Asked every physics tick: lib keeps the module to hand when it's loaded.
+	var confirm: SlopitectModule = _lib.module("confirm") if _lib else ctx["modules"].module("confirm")
 	return confirm != null and confirm.has_method("asking") and confirm.call("asking")
 
 
