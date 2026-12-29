@@ -70,6 +70,7 @@ func _go() -> void:
 	_check("ids: none there is an error", not _r({"cmd": "ui_element_remove", "id_panel": "zz_win", "ids": ["nope"]}).get("ok", true))
 	await get_tree().process_frame
 	await get_tree().process_frame
+	ctx["modules"].module("vrui").call("wait_for_save")
 	var saved_ids := []
 	var saved = JSON.parse_string(FileAccess.get_file_as_string("user://ui.json"))
 	for panel in (saved if saved is Array else []):
@@ -92,12 +93,29 @@ func _go() -> void:
 		and (rebuilt as Label).text == "bigger", [r, rebuilt])
 	await get_tree().process_frame
 	await get_tree().process_frame
+	vrui.call("wait_for_save")
 	saved = JSON.parse_string(FileAccess.get_file_as_string("user://ui.json"))
 	var saved_text := ""
 	for panel in (saved if saved is Array else []):
 		if panel.get("id_panel") == "zz_win":
 			saved_text = panel["elements"][0].get("text", "")
 	_check("text update saved in ui.json", saved_text == "bigger", saved_text)
+	# Only changed windows are encoded again; the file still holds every window, in order.
+	var cache: Dictionary = vrui.get("_save_cache")
+	var before_text: Dictionary = {}
+	for id in cache: before_text[id] = cache[id]
+	r = _r({"cmd": "ui_element_update", "id_panel": "zz_win", "id_element": "t", "text": "again"})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	vrui.call("wait_for_save")
+	var changed_ids := []
+	for id in cache:
+		if not before_text.has(id) or before_text[id] != cache[id]: changed_ids.append(id)
+	_check("save: only the changed window is encoded again", changed_ids == ["zz_win"], changed_ids)
+	saved = JSON.parse_string(FileAccess.get_file_as_string("user://ui.json"))
+	var file_ids: Array = (saved if saved is Array else []).map(func(p): return p.get("id_panel"))
+	var live_ids: Array = vrui.get("panels").map(func(p): return p["id_panel"])
+	_check("save: the file holds every window in order", file_ids == live_ids, [file_ids, live_ids])
 	_heard.clear()
 	_r({"cmd": "ui_remove", "id_panel": "zz_win"})
 	_check("removed: changed and hidden", ["changed", "zz_win"] in _heard and ["shown", "zz_win", false] in _heard, _heard)
