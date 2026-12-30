@@ -81,7 +81,6 @@ const SHARP := 40.0  # degrees: a sharper turn in a revolve's outline gets its o
 const COLORS := ["#d8d8d8", "#c0392b", "#e67e22", "#f1c40f", "#27ae60", "#2980b9", "#8e44ad", "#5d4037", "#333333"]
 const MARKER_SECONDS := 0.5  # how often the attach-point markers follow the shapes, while shown
 const RAY_LENGTH := 15.0
-const RAY_STEP := 0.05
 const TIP := 0.1  # metres in front of the controller where Draw puts a wall point
 const PLACE_DISTANCE := 1.5
 const MARKER_RANGE := 4.0  # attach points are shown on shapes this close
@@ -96,6 +95,7 @@ var _markers: MultiMeshInstance3D
 var _selected := false
 var _since_markers := 0.0
 var _lib: SlopitectModule
+var _landscape: SlopitectModule  # the shaped ground, when it's loaded
 var _busy := 0  # cuts being built
 
 
@@ -147,6 +147,17 @@ func lib_ready(lib) -> void:
 	_lib = lib
 	if lib:
 		lib.follow(self, "lib", "thing_exited", _gone)
+		lib.watch(self, "landscape", _landscape_here, _landscape_gone)
+	else:
+		_landscape = null
+
+
+func _landscape_here(landscape: SlopitectModule) -> void:
+	_landscape = landscape
+
+
+func _landscape_gone(_old: SlopitectModule) -> void:
+	_landscape = null
 
 
 func _gone(node_name: String) -> void:
@@ -1796,15 +1807,15 @@ func _aim_ground():
 	var hand: Node3D = ctx["right"]
 	var from := hand.global_position
 	var along := -hand.global_basis.z
-	var landscape: SlopitectModule = ctx["modules"].module("landscape")
-	var t := 0.0
-	while t < RAY_LENGTH:
-		t += RAY_STEP
-		var p := from + along * t
-		var ground: float = landscape.call("height_at", p.x, p.z) if landscape else 0.0
-		if p.y <= ground:
-			return Vector3(p.x, ground, p.z)
-	return null
+	if _landscape and _landscape.has_method("ground_hit"):
+		return _landscape.call("ground_hit", from, along, RAY_LENGTH)
+	# Without the landscape, the flat floor.
+	if from.y <= 0.0:
+		return Vector3(from.x, 0.0, from.z)
+	if along.y >= 0.0:
+		return null
+	var t := from.y / -along.y
+	return from + along * t if t <= RAY_LENGTH else null
 
 
 func _in_front() -> Vector3:

@@ -58,6 +58,7 @@ var _type := "hinge"
 var _axis := "normal"
 var _first := {}  # the connect tool's first pick: {name, position, normal, point}
 var _chosen := false
+var _drawn_marks := []  # the lines the marks mesh has now
 var _marks: MeshInstance3D
 var _triangles := {}  # mesh instance id -> TriangleMesh, for pointing
 var _lib: SlopitectModule
@@ -148,6 +149,7 @@ func _update_running() -> void:
 	set_process(marks)
 	if not marks:
 		(_marks.mesh as ImmediateMesh).clear_surfaces()
+		_drawn_marks = []
 		_marks.visible = false
 
 
@@ -797,11 +799,14 @@ func _vec_out(v: Vector3) -> Array:
 
 # --- Marks --------------------------------------------------------------------------
 
+# Runs each frame while the marks are shown; the lines are made again only
+# when one of them moves.
 func _process(_delta: float) -> void:
 	var mesh := _marks.mesh as ImmediateMesh
-	mesh.clear_surfaces()
 	_marks.visible = _prefs["show"] == "always" or (_prefs["show"] == "tool" and _chosen)
 	if not _marks.visible:
+		mesh.clear_surfaces()
+		_drawn_marks = []
 		return
 	var lines := []  # [from, to, colour]
 	for node_name in _named_points():
@@ -831,6 +836,10 @@ func _process(_delta: float) -> void:
 	if not _first.is_empty():
 		_cross(lines, _first["position"], 0.04, Color.GREEN)
 		lines.append([_first["position"], _first["position"] + _tool_axis(_first["normal"]) * 0.12, Color.GREEN])
+	if lines == _drawn_marks:
+		return  # nothing moved: the lines already there stay
+	_drawn_marks = lines
+	mesh.clear_surfaces()
 	if lines.is_empty():
 		return
 	mesh.surface_begin(Mesh.PRIMITIVE_LINES)

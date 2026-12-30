@@ -9,9 +9,9 @@ extends SlopitectModule
 # it's unloaded. The heights are saved in the app's own storage
 # (user://landscape.bin) after every change.
 #
-# Other modules can use height_at(x, z), and set_heights() / get_heights()
-# with flatten_along() for things like paths; "changed" fires after each
-# finished change.
+# Other modules can use height_at(x, z), ground_hit() for where a ray meets
+# the ground, and set_heights() / get_heights() with flatten_along() for
+# things like paths; "changed" fires after each finished change.
 
 signal changed
 
@@ -69,6 +69,7 @@ var _before := PackedFloat32Array()  # the heights when the stroke began
 var _flatten_to := 0.0
 var _since_upload := 0.0
 var _lib: SlopitectModule
+var _top := 0.0  # no height is above this (it can be a little high after lowering)
 const UPLOAD_SECONDS := 0.05  # while painting, the ground is drawn again 20 times a second
 
 
@@ -165,8 +166,6 @@ func tool_trigger(down: bool) -> void:
 
 
 func _physics_process(delta: float) -> void:
-	if not _selected:
-		return
 	var hit = _aim()
 	_marker.visible = hit != null
 	if hit == null:
@@ -216,6 +215,7 @@ func _apply(mode: String, x: float, z: float, radius: float, amount: float, targ
 				"flatten":
 					h += (target - h) * minf(1.0, amount * 4.0 * w)
 			_heights[k] = clampf(h, LOWEST, HIGHEST)
+			_top = maxf(_top, _heights[k])
 
 
 # --- For other modules ---------------------------------------------------------------
@@ -236,6 +236,42 @@ func inside(x: float, z: float) -> bool:
 	return absf(x) <= AREA / 2.0 and absf(z) <= AREA / 2.0
 
 
+# Where a ray from `from` along `along` (a unit vector) first meets the
+# ground within `length` metres, or null. Outside the shaped area the ground
+# is the flat floor (height 0). The ray starts where it comes down to the
+# highest point, so pointing up or over flat ground costs almost nothing.
+func ground_hit(from: Vector3, along: Vector3, length: float):
+	var top := maxf(_top, 0.0)
+	var t := 0.0
+	if from.y > top:
+		if along.y >= 0.0:
+			return null  # going up from above every height
+		t = (from.y - top) / -along.y
+		if t > length:
+			return null
+	var last := from + along * t
+	while t < length:
+		t = minf(t + RAY_STEP, length)
+		var p := from + along * t
+		if p.y <= _ground(p.x, p.z):
+			# Narrow it down between the last point above and this one below.
+			var a := last
+			var b := p
+			for n in 8:
+				var m := (a + b) / 2.0
+				if m.y <= _ground(m.x, m.z):
+					b = m
+				else:
+					a = m
+			return Vector3(b.x, _ground(b.x, b.z), b.z)
+		last = p
+	return null
+
+
+func _ground(x: float, z: float) -> float:
+	return height_at(x, z) if inside(x, z) else 0.0
+
+
 func get_heights() -> PackedFloat32Array:
 	return _heights.duplicate()
 
@@ -245,6 +281,7 @@ func set_heights(heights: PackedFloat32Array) -> void:
 		push_error("Slopitect landscape: set_heights got %d heights, needs %d" % [heights.size(), N * N])
 		return
 	_heights = heights.duplicate()
+	_find_top()
 	_upload()
 	_save()
 	changed.emit()
@@ -281,6 +318,7 @@ func flatten_along(points: PackedVector3Array, half_width: float) -> void:
 			var w := 1.0 if best <= half_width else 1.0 - (best - half_width) / STEP
 			var k := j * N + i
 			_heights[k] = clampf(lerpf(_heights[k], best_y, w), LOWEST, HIGHEST)
+			_top = maxf(_top, _heights[k])
 	_upload()
 
 
@@ -365,6 +403,7 @@ func _height_command(request: Dictionary) -> Dictionary:
 func _reset_command(_request: Dictionary) -> Dictionary:
 	var before := _heights.duplicate()
 	_heights.fill(0.0)
+	_top = 0.0
 	_upload()
 	_record("flatten everything", before)
 	return {"ok": true}
@@ -384,28 +423,11 @@ func _record(label: String, before: PackedFloat32Array) -> void:
 		_tools.call("push_undo", "landscape: " + label, set_heights.bind(before), set_heights.bind(after))
 
 
-# Where the right controller points at the ground, or null.
+# Where the right controller points at the shaped ground, or null.
 func _aim():
-	var from: Vector3 = ctx["right"].global_position
-	var along: Vector3 = -ctx["right"].global_basis.z
-	var last := from
-	var t := 0.0
-	while t < RAY_LENGTH:
-		t += RAY_STEP
-		var p := from + along * t
-		if inside(p.x, p.z) and p.y <= height_at(p.x, p.z):
-			# Narrow it down between the last point above and this one below.
-			var a := last
-			var b := p
-			for n in 8:
-				var m := (a + b) / 2.0
-				if m.y <= height_at(m.x, m.z):
-					b = m
-				else:
-					a = m
-			return b
-		last = p
-	return null
+	var hand: Node3D = ctx["right"]
+	var hit = ground_hit(hand.global_position, -hand.global_basis.z, RAY_LENGTH)
+	return hit if hit != null and inside(hit.x, hit.z) else null
 
 
 func _grid(x: float, z: float) -> Vector2i:
@@ -456,6 +478,13 @@ func _load() -> void:
 		push_error("Slopitect landscape: %s is not a %dx%d ground; starting flat" % [SAVE_PATH, N, N])
 		return
 	_heights = data
+	_find_top()
+
+
+func _find_top() -> void:
+	_top = LOWEST
+	for h in _heights:
+		_top = maxf(_top, h)
 
 
 func _save() -> void:

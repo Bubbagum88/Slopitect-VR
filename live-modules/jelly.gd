@@ -17,6 +17,8 @@ const SWAY := 0.108  # squash per m/s² of sideways acceleration, each second
 const MAX_PUSH := 36.0  # the most the movement can push the spring, each second
 const MAX_SQUASH := 0.4
 const TELEPORT := 20.0  # m/s; faster than this is a jump in place, not movement
+const REST := 0.0005  # squash this small (0.05 %) and still: it's settled
+const REST_PUSH := 0.01
 
 var settings := DEFAULTS.duplicate()
 var _body: Node3D
@@ -72,6 +74,12 @@ func _process(delta: float) -> void:
 	var push := clampf(acc.y * RISE - Vector2(acc.x, acc.z).length() * SWAY, -MAX_PUSH, MAX_PUSH)
 	_speed += (-float(settings["stiffness"]) * _squash - float(settings["damping"]) * _speed + push) * delta
 	_squash = clampf(_squash + _speed * delta, -MAX_SQUASH, MAX_SQUASH)
+	if absf(push) < REST_PUSH and absf(_squash) < REST and absf(_speed) < REST * 10.0:
+		_squash = 0.0  # settled: the body keeps its own size, untouched every frame
+		_speed = 0.0
+		if _body.scale != _base_scale:
+			_body.scale = _base_scale
+		return
 	var side := 1.0 / sqrt(1.0 + _squash)
 	_body.scale = _base_scale * Vector3(side, 1.0 + _squash, side)
 

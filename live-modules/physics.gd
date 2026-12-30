@@ -253,8 +253,9 @@ func _physics_process(_delta: float) -> void:
 			body.angular_velocity = Vector3.ZERO
 			entry["written"] = node.global_transform
 			continue
-		if body.freeze:
-			continue
+		if body.freeze or (body.sleeping and entry.get("asleep", false)):
+			continue  # resting: the thing was put where the body is when it fell asleep
+		entry["asleep"] = body.sleeping
 		if body.global_position.y < LOST_BELOW:
 			print("Slopitect physics: %s fell out of the world; put back" % node_name)
 			body.global_transform = entry["home"]

@@ -51,6 +51,8 @@ func _go() -> void:
 	_check("poke", (await _r({"cmd": "jelly_poke", "strength": 1})).ok)
 	await _frames(5)
 	_check("poke wobbles", absf(b.scale.y / base.y - 1.0) > 0.01, b.scale)
+	await _frames(400)
+	_check("settles back to its own size", b.scale == base, [b.scale, base])
 	for bad in [{"stiffness": 5}, {"damping": "x"}, {"bounce": 1}]:
 		var q := {"cmd": "jelly_config"}; q.merge(bad)
 		_check("config refuses " + str(bad), not (await _r(q)).ok)
