@@ -232,35 +232,41 @@ func _body_gone(node_name: String, body: RigidBody3D) -> void:
 		_restore.call_deferred(node_name)
 
 
+# One transform read per thing: one that nothing moved and whose body is
+# frozen or resting costs a single comparison.
 func _physics_process(_delta: float) -> void:
 	for node_name in _bodies.keys():
 		var entry: Dictionary = _bodies[node_name]
 		var node = entry["node"]  # untyped: the thing may have been freed
-		if not is_instance_valid(node) or not node.is_inside_tree() or String(node.name) != node_name:
+		if not is_instance_valid(node) or not node.is_inside_tree() or node.name != node_name:
 			_drop_body(node_name)  # deleted or renamed; it gets a body again when it's back
 			continue
 		var body: RigidBody3D = entry["body"]
-		var scale: Vector3 = node.global_basis.get_scale()
-		if not scale.is_equal_approx(entry["scale"]) and not entry["held"]:
-			# Resized: a new shape to match. Not while a hand holds it (two-hand
-			# resizing changes it every frame); it's made when it's let go.
-			_make_body(node, _settings[node_name])
-			continue
-		if entry["held"] or not node.global_transform.is_equal_approx(entry["written"]):
+		var xf: Transform3D = node.global_transform
+		if entry["held"] or not xf.is_equal_approx(entry["written"]):
+			if not entry["held"] and not xf.basis.get_scale().is_equal_approx(entry["scale"]):
+				# Resized: a new shape to match. Not while a hand holds it (two-hand
+				# resizing changes it every frame); it's made when it's let go.
+				_make_body(node, _settings[node_name])
+				continue
 			# Moved by a hand or a command: the body goes where the thing is.
-			body.global_transform = Transform3D(node.global_basis.orthonormalized(), node.global_position)
+			body.global_transform = Transform3D(xf.basis.orthonormalized(), xf.origin)
 			body.linear_velocity = Vector3.ZERO
 			body.angular_velocity = Vector3.ZERO
-			entry["written"] = node.global_transform
+			entry["written"] = xf
 			continue
-		if body.freeze:
-			continue
-		if body.global_position.y < LOST_BELOW:
+		if body.freeze or (body.sleeping and entry.get("asleep", false)):
+			continue  # resting: the thing was put where the body is when it fell asleep
+		entry["asleep"] = body.sleeping
+		var pose := body.global_transform
+		if pose.origin.y < LOST_BELOW:
 			print("Slopitect physics: %s fell out of the world; put back" % node_name)
 			body.global_transform = entry["home"]
 			body.linear_velocity = Vector3.ZERO
-		node.global_transform = Transform3D(body.global_basis * Basis.from_scale(scale), body.global_position)
-		entry["written"] = node.global_transform
+			pose = entry["home"]
+		xf = Transform3D(pose.basis * Basis.from_scale(entry["scale"]), pose.origin)
+		node.global_transform = xf
+		entry["written"] = xf
 
 
 # For the grab module: a held thing follows the hand, not the physics.
@@ -274,6 +280,11 @@ func hold(node: Node3D, on: bool) -> void:
 	if _settings[node_name]["mode"] == "dynamic":
 		body.freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC
 		body.freeze = on
+
+
+# A thing's physics setting: "off", "static" or "dynamic" (for inspect.gd's buttons).
+func mode_of(node_name: String) -> String:
+	return _settings[node_name]["mode"] if _settings.has(node_name) else "off"
 
 
 # For the joints module: the body standing in for a thing (null when its

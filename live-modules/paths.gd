@@ -17,7 +17,6 @@ const MAX_POINTS := 100
 const SPACING := 0.2  # metres between the strip's cross-sections
 const LIFT := 0.03  # how far above the ground the strip is drawn
 const RAY_LENGTH := 15.0
-const RAY_STEP := 0.05
 
 var settings := {"width": 1.0, "color": "#8a7a5c", "flatten": true, "texture": "", "texture_scale": 2.0}
 
@@ -27,7 +26,6 @@ var _textures := {}  # texture path -> Texture2D
 var _draft: Array = []  # [[x, z]...] of the path being put down
 var _draft_node: Node3D
 var _marker: MeshInstance3D
-var _selected := false
 var _landscape: SlopitectModule
 var _lib: SlopitectModule
 var _next := 1
@@ -88,7 +86,6 @@ func tool_info() -> Dictionary:
 
 
 func tool_selected(on: bool) -> void:
-	_selected = on
 	set_physics_process(on)
 	_marker.visible = false
 
@@ -104,8 +101,6 @@ func tool_trigger(down: bool) -> void:
 
 
 func _physics_process(_delta: float) -> void:
-	if not _selected:
-		return
 	var hit = _aim()
 	_marker.visible = hit != null
 	if hit != null:
@@ -503,15 +498,18 @@ func _ground(x: float, z: float) -> float:
 
 # Where the right controller points at the ground, or null.
 func _aim():
-	var from: Vector3 = ctx["right"].global_position
-	var along: Vector3 = -ctx["right"].global_basis.z
-	var t := 0.0
-	while t < RAY_LENGTH:
-		t += RAY_STEP
-		var p := from + along * t
-		if p.y <= _ground(p.x, p.z):
-			return p
-	return null
+	var hand: Node3D = ctx["right"]
+	var from := hand.global_position
+	var along := -hand.global_basis.z
+	if _landscape and _landscape.has_method("ground_hit"):
+		return _landscape.call("ground_hit", from, along, RAY_LENGTH)
+	# Without the landscape, the flat floor.
+	if from.y <= 0.0:
+		return Vector3(from.x, 0.0, from.z)
+	if along.y >= 0.0:
+		return null
+	var t := from.y / -along.y
+	return from + along * t if t <= RAY_LENGTH else null
 
 
 func _load() -> void:

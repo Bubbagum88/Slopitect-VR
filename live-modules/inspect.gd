@@ -161,10 +161,8 @@ func _box(thing: Node3D) -> AABB:
 
 
 func _physics_mode(node_name: String) -> String:
-	for thing in ctx["server"].run({"cmd": "physics_status"}).get("things", []):
-		if thing.get("name") == node_name:
-			return thing.get("mode", "off")
-	return "off"
+	var physics: SlopitectModule = _lib.module("physics") if _lib else null
+	return physics.call("mode_of", node_name) if physics and physics.has_method("mode_of") else "off"
 
 
 func _flag(node_name: String, key: String) -> bool:
