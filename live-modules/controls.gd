@@ -57,7 +57,6 @@ const DEFAULT_BUTTONS := {
 	"left/primary_click": "left_stick",  # pressing the left thumbstick in
 }
 const DEFAULT_STICKS := {"left": "walk", "right": "turn"}
-const VALUES := ["grip", "trigger", "trigger_touch", "thumb_touch"]
 const THUMB_TOUCHES := ["ax_touch", "by_touch", "primary_touch"]
 const MAX_COMMAND := 2000  # characters of a bound command, as JSON
 const MOVE_PATH := "user://move.json"
@@ -403,14 +402,7 @@ func _move_config(request: Dictionary) -> Dictionary:
 					return {"ok": false, "error": "\"follow_ground\" must be true or false"}
 		changes[key] = float(value) if _number(value) and typeof(value) != TYPE_BOOL else value
 	move.merge(changes, true)
-	var out := FileAccess.open(MOVE_PATH, FileAccess.WRITE)
-	if out:
-		out.store_string(JSON.stringify(move, "\t"))
-		out.close()
-	else:
-		push_error("Slopitect controls: couldn't save %s (error %d)" % [MOVE_PATH, FileAccess.get_open_error()])
-	if _lib:
-		_lib.touch(self)  # the Settings window shows the new values
+	_write_file(MOVE_PATH, move)
 	return {"ok": true, "settings": move}
 
 
@@ -418,7 +410,7 @@ func _load_move() -> void:
 	move = MOVE_DEFAULTS.duplicate()
 	if not FileAccess.file_exists(MOVE_PATH):
 		return
-	var saved = JSON.parse_string(FileAccess.get_file_as_string(MOVE_PATH))
+	var saved = _read_file(MOVE_PATH)
 	if typeof(saved) != TYPE_DICTIONARY:
 		push_error("Slopitect controls: %s isn't readable; using the default move settings" % MOVE_PATH)
 		return
@@ -518,7 +510,7 @@ func _load() -> void:
 	sticks = DEFAULT_STICKS.duplicate()
 	if not FileAccess.file_exists(SETTINGS_PATH):
 		return
-	var saved = JSON.parse_string(FileAccess.get_file_as_string(SETTINGS_PATH))
+	var saved = _read_file(SETTINGS_PATH)
 	if typeof(saved) != TYPE_DICTIONARY or typeof(saved.get("buttons")) != TYPE_DICTIONARY or typeof(saved.get("sticks")) != TYPE_DICTIONARY:
 		push_error("Slopitect controls: %s isn't readable; using the default bindings" % SETTINGS_PATH)
 		return
@@ -533,11 +525,25 @@ func _load() -> void:
 
 
 func _save() -> void:
-	var out := FileAccess.open(SETTINGS_PATH, FileAccess.WRITE)
-	if out == null:
-		push_error("Slopitect controls: couldn't save %s (error %d)" % [SETTINGS_PATH, FileAccess.get_open_error()])
-		return
-	out.store_string(JSON.stringify({"buttons": buttons, "sticks": sticks}, "\t"))
-	out.close()
+	_write_file(SETTINGS_PATH, {"buttons": buttons, "sticks": sticks})
+
+
+# Its two files are read in setup(), before lib may be there, so lib's
+# read_json / write_json are used only once it is.
+func _read_file(path: String):
+	return _lib.read_json(path) if _lib else JSON.parse_string(FileAccess.get_file_as_string(path))
+
+
+func _write_file(path: String, data: Dictionary) -> void:
 	if _lib:
+		var problem: String = _lib.write_json(path, data, "\t")
+		if not problem.is_empty():
+			push_error("Slopitect controls: " + problem)
 		_lib.touch(self)  # the Settings window shows the new values
+		return
+	var out := FileAccess.open(path, FileAccess.WRITE)
+	if out == null:
+		push_error("Slopitect controls: couldn't save %s (error %d)" % [path, FileAccess.get_open_error()])
+		return
+	out.store_string(JSON.stringify(data, "\t"))
+	out.close()
