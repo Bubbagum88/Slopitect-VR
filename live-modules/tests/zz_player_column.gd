@@ -1,5 +1,5 @@
 extends SlopitectModule
-# Headless checks for player_column.gd. Run: tests/run.sh player_column lib zz_player_column
+# Headless checks for player_column.gd. Run: tests/run.sh physics player_column lib zz_player_column
 var _fails := 0
 
 
@@ -35,6 +35,13 @@ func _go() -> void:
 	cam.global_position = Vector3(1.0, 1.7, 2.0)
 	for i in 3: await get_tree().physics_frame
 	_check("follows the head at hip height", col.global_position.distance_to(Vector3(1.0, m.HIP_Y, 2.0)) < 0.01, col.global_position)
+	# Idle means off: nothing can bump into it without a body-making module.
+	await _r({"cmd": "code_unload", "name": "physics"})
+	await get_tree().process_frame
+	_check("no physics module: idle", not m.is_physics_processing())
+	var back := await _r({"cmd": "code_load", "name": "physics"})
+	for i in 3: await get_tree().process_frame
+	_check("physics back: follows again", m.is_physics_processing(), back)
 	await _r({"cmd": "code_unload", "name": "player_column"})
 	await get_tree().process_frame
 	_check("column removed on unload", not is_instance_valid(col) or col.is_queued_for_deletion())

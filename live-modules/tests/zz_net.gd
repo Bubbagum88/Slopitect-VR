@@ -72,4 +72,19 @@ func _go() -> void:
 	_check("lib loads after", await _load("lib") == "")
 	var ok := await _r({"cmd": "net_fetch", "url": "https://example.invalid/x.bin"})
 	_check("net_fetch past the lib check", not "lib" in str(ok.get("error")), ok)
+
+	# Cached patterns give the same answers as before.
+	net = ctx["modules"].module("net")
+	var page := "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&amp;rut=1\">A &amp; <b>B</b></a><a class=\"result__snippet\">snip &#39;x&#39;</a>"
+	var found: Array = net.parse_results(page)
+	_check("search results parsed", found.size() == 1 and found[0]["url"] == "https://example.com/a" and found[0]["title"] == "A & B" and found[0]["snippet"] == "snip 'x'", found)
+	_check("parsed the same the second time", net.parse_results(page) == found)
+	var text: Dictionary = net.page_text("<head><title>T</title></head><p>one</p><script>x</script><p>two &#169;</p>")
+	_check("page text", text["text"] == "one\ntwo \u00a9" or text["text"] == "one\ntwo ©", text)
+	# A search still running when net unloads answers instead of waiting forever.
+	var search: Dictionary = ctx["server"].run({"cmd": "net_search", "query": "zz unload test"})
+	var pending: SlopitectPending = search.get("wait")
+	ctx["modules"].unload("net")
+	await _wait(0.1)
+	_check("unloading answers a running search", pending != null and pending.finished and "unloaded" in str(pending.result.get("error")), pending.result if pending else search)
 	_finish()

@@ -29,9 +29,27 @@ func _go() -> void:
 	for i in 5: await get_tree().process_frame
 	var m = ctx["modules"].module("greet")
 	_check("loaded", m != null)
-	_check("runs with avatar and controls", m.is_processing())
+	var look: Timer = m.get("_look")
+	_check("watching with avatar and controls", look != null and not look.is_stopped())
+	# Idle means off: a hand far from the avatar costs no per-frame work.
+	var at: Vector3 = ctx["modules"].module("avatar").root().global_position
+	var left: Node3D = ctx["left"]
+	var right: Node3D = ctx["right"]
+	left.global_position = at + Vector3(10, 0, 0)
+	right.global_position = at + Vector3(-10, 0, 0)
+	await get_tree().create_timer(0.4).timeout
+	_check("hands away: no per-frame work", not m.is_processing())
+	left.global_position = at + Vector3(0.5, 0, 0.5)
+	await get_tree().create_timer(0.4).timeout
+	_check("hand near: watches every frame", m.is_processing())
+	left.global_position = at + Vector3(10, 0, 0)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_check("hand away again: back to idle", not m.is_processing() and not look.is_stopped())
+	left.global_position = at + Vector3(0.5, 0, 0.5)
+	await get_tree().create_timer(0.4).timeout
 	await _r({"cmd": "code_unload", "name": "avatar"})
 	await get_tree().process_frame
-	_check("idle without the avatar", not m.is_processing())
+	_check("idle without the avatar", not m.is_processing() and look.is_stopped())
 	_check("wave needs three swings", not m._wave("left", 0.0, true) and not m._wave("left", 0.2, true))
 	_finish()

@@ -1,15 +1,20 @@
 extends SlopitectModule
 
-# Jump with the right A button, and stand on top of things in the world.
-# A second A press in the air starts flying: hold A to rise, hold B to sink,
-# and sinking onto the ground lands you. Runs after controls, so it sets the
-# play area's height and lands you on boxes.
+# Jump with the right A button. A second A press in the air starts flying:
+# hold A to rise, hold B to sink, and sinking onto the ground lands you
+# (a quick double A while flying drops you instead). On the ground you
+# follow the landscape's height, and walking off a drop taller than STEP
+# falls. Runs after controls, so it sets the play area's height last.
+#
+# Per frame it only does the work the state needs: with no landscape and
+# your feet on the floor it just checks nothing else moved you.
 
 const GRAVITY := 9.8
 const JUMP_SPEED := 4.8  # m/s up: about 1.2 m, enough for a 1 m box
 const FLY_SPEED := 3.0  # m/s up or down while flying
 const STEP := 0.6  # a step up or down this high is walked, taller falls
-const NONE := -1000.0
+const MOVED := 0.3  # m: moved this far by something else (a teleport) takes the new height
+const DOUBLE_A := 350  # ms between two A presses that drop you out of flying
 
 var _origin: Node3D = null
 var _feet := 0.0  # the play area's height now
@@ -19,7 +24,6 @@ var _can_fly := false  # a second A press in the air starts flying
 var _flying := false
 var _a_down := false  # right A held
 var _b_down := false  # right B held
-var _boxes: Array = []  # world-space boxes of the things in the world, made when _top_under asks
 var _lib: SlopitectModule
 var _landscape: SlopitectModule  # through lib, rather than looking it up every frame
 var _last_a := -10000  # ticks of the last A press while flying
@@ -45,10 +49,29 @@ func _landscape_gone(_old: SlopitectModule) -> void:
 	_landscape = null
 
 
+func _exit_tree() -> void:
+	_landscape = null
+	_origin = null
+
+
 func on_action(action: String, down: bool) -> bool:
-	if action == "right_a" and down and _flying:
+	if action == "right_a":
+		return _a(down)
+	if action == "right_b":
+		return _b(down)
+	return false
+
+
+func _a(down: bool) -> bool:
+	if not down:
+		var held := _a_down
+		_a_down = false
+		return held
+	if _origin == null:
+		return false
+	if _flying:
 		var now := Time.get_ticks_msec()
-		if now - _last_a < 350:
+		if now - _last_a < DOUBLE_A:  # double A: stop flying and fall
 			_flying = false
 			_air = true
 			_vy = 0.0
@@ -56,55 +79,49 @@ func on_action(action: String, down: bool) -> bool:
 			_last_a = -10000
 			return true
 		_last_a = now
-	return _old_on_action(action, down)
-
-
-func _old_on_action(action: String, down: bool) -> bool:
-	if action == "right_a":
-		if not down:
-			var held := _a_down
-			_a_down = false
-			return held
-		if _origin == null:
-			return false
-		if _flying:
-			_a_down = true
-			return true
-		if _air:
-			if _can_fly:
-				_can_fly = false
-				_flying = true
-				_air = false
-				_vy = 0.0
-				_a_down = true
-			return true
-		_air = true
-		_vy = JUMP_SPEED
-		_can_fly = true
+		_a_down = true
 		return true
-	if action == "right_b":
-		if not down:
-			var held_b := _b_down
-			_b_down = false
-			return held_b
-		if _flying:
-			_b_down = true
-			return true
+	if _air:
+		if _can_fly:  # second press in the air: fly
+			_can_fly = false
+			_flying = true
+			_air = false
+			_vy = 0.0
+			_a_down = true
+		return true
+	_air = true
+	_vy = JUMP_SPEED
+	_can_fly = true
+	return true
+
+
+func _b(down: bool) -> bool:
+	if not down:
+		var held := _b_down
+		_b_down = false
+		return held
+	if _flying:
+		_b_down = true
+		return true
 	return false
 
 
 func _process(delta: float) -> void:
-	var camera: Node3D = ctx["camera"]
 	if _origin == null:
-		_origin = camera.get_parent() as Node3D
+		_origin = (ctx["camera"] as Node3D).get_parent() as Node3D
 		if _origin == null:
 			return
 		_feet = _origin.global_position.y
+	var y := _origin.global_position.y
 	# Moved by something else (a teleport): take the new height.
-	if not _air and not _flying and absf(_origin.global_position.y - _feet) > 0.3:
-		_feet = _origin.global_position.y
-	var head := camera.global_position
-	var target := _ground(head.x, head.z)
+	if not _air and not _flying and absf(y - _feet) > MOVED:
+		_feet = y
+	var target := 0.0
+	if _landscape != null:
+		var head := (ctx["camera"] as Node3D).global_position
+		target = _ground(head.x, head.z)
+	elif not _air and not _flying and _feet == target and y == _feet:
+		return  # on the floor and nothing moved you: nothing to do
 	if _flying:
 		_fly(delta, target)
 	elif _air:
@@ -137,45 +154,8 @@ func _fly(delta: float, target: float) -> void:
 			_can_fly = false
 
 
+# The landscape's height under (x, z), or the floor (0) off it.
 func _ground(x: float, z: float) -> float:
-	var landscape: SlopitectModule = _landscape if _lib else ctx["modules"].module("landscape")
-	if landscape and is_instance_valid(landscape) and landscape.call("inside", x, z):
-		return float(landscape.call("height_at", x, z))
+	if is_instance_valid(_landscape) and _landscape.call("inside", x, z):
+		return float(_landscape.call("height_at", x, z))
 	return 0.0
-
-
-# The highest top of a thing under (x, z) that is not above limit, or NONE.
-# Nothing calls it yet (standing on things isn't joined up to _process), so
-# the world's boxes are measured when it's asked, not four times a second.
-func _top_under(x: float, z: float, limit: float) -> float:
-	_scan()
-	var best := NONE
-	for b in _boxes:
-		var box: AABB = b
-		var top := box.end.y
-		if top <= limit and top > best and x >= box.position.x and x <= box.end.x and z >= box.position.z and z <= box.end.z:
-			best = top
-	return best
-
-
-func _scan() -> void:
-	_boxes.clear()
-	var world: Node = ctx["world"]
-	for child in world.get_children():
-		if child is Node3D and child.name != "Ground" and child.is_visible_in_tree():
-			var box := _box_of(child)
-			if box.size.y > 0.0:
-				_boxes.append(box)
-
-
-# A thing's box in world space, round all its meshes.
-func _box_of(node: Node3D) -> AABB:
-	var box := AABB()
-	var first := true
-	var meshes: Array = [node] if node is MeshInstance3D else node.find_children("*", "MeshInstance3D", true, false)
-	for m in meshes:
-		var mesh := m as MeshInstance3D
-		var mesh_box: AABB = mesh.global_transform * mesh.get_aabb()
-		box = mesh_box if first else box.merge(mesh_box)
-		first = false
-	return box

@@ -38,16 +38,31 @@ func _go() -> void:
 	await get_tree().create_timer(1.5).timeout
 	_check("lands again", absf(origin.global_position.y - start) < 0.05, origin.global_position.y)
 	_check("B on the ground isn't taken", not m.on_action("right_b", true))
-	# The landscape is found through lib (not looked up every frame), and the
-	# world's boxes are only measured when asked.
+	# The landscape is found through lib (not looked up every frame).
 	var landscape = ctx["modules"].module("landscape")
 	_check("landscape found through lib", landscape != null and m.get("_landscape") == landscape)
-	_check("no box scan four times a second", (m.get("_boxes") as Array).is_empty())
-	ctx["server"].run({"cmd": "spawn", "shape": "box", "name": "zz_step", "position": [5, 0.5, 5]})
-	_check("boxes measured when asked", m.call("_top_under", 5.0, 5.0, 10.0) > 0.5, m.call("_top_under", 5.0, 5.0, 10.0))
+	# Flying: A in the air, then A again flies; B sinks and lands.
+	_check("jump again", m.on_action("right_a", true))
+	m.on_action("right_a", false)
+	await get_tree().process_frame
+	_check("second A in the air flies", m.on_action("right_a", true) and m.get("_flying"))
+	await get_tree().create_timer(0.3).timeout
+	m.on_action("right_a", false)
+	var up := origin.global_position.y
+	_check("holding A rose", up > start + 0.5, up)
+	await get_tree().create_timer(0.3).timeout
+	_check("hovers without A", absf(origin.global_position.y - up) < 0.01, origin.global_position.y)
+	_check("B sinks while flying", m.on_action("right_b", true))
+	await get_tree().create_timer(2.0).timeout
+	m.on_action("right_b", false)
+	_check("sank onto the ground and landed", not m.get("_flying") and absf(origin.global_position.y - start) < 0.05, [m.get("_flying"), origin.global_position.y])
 	ctx["modules"].unload("landscape")
 	await get_tree().process_frame
 	_check("landscape gone: let go", m.get("_landscape") == null)
 	await get_tree().create_timer(0.2).timeout
 	_check("still on the floor without it", absf(origin.global_position.y - start) < 0.05, origin.global_position.y)
+	# A teleport up with no landscape still falls back to the floor.
+	origin.global_position.y = start + 3.0
+	await get_tree().create_timer(1.2).timeout
+	_check("moved up by something else: falls to the floor", absf(origin.global_position.y - start) < 0.05, origin.global_position.y)
 	_finish()
