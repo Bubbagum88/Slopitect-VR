@@ -25,6 +25,27 @@ env:
   SHERPA_AAR_SHA256: 633c24321e06b1fe79feafa03ea16cbc0f8a286641e2da3559bac91bdb13bd96
 
 jobs:
+  tests:
+    # Runs every live-module test suite (live-modules/tests/zz_*.gd) headless in
+    # Godot, so a PR that regresses a module fails here instead of only on the
+    # headset. Needs only the Godot binary: the suites boot the project without
+    # the native addons (GDExtension load errors at boot are non-fatal).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Godot ${{ env.GODOT_VERSION }}
+        run: |
+          set -euo pipefail
+          base=https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable
+          curl -fsSL -o godot.zip "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          echo "$GODOT_SHA512  godot.zip" | sha512sum -c
+          unzip -q godot.zip
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" "$GITHUB_WORKSPACE/godot"
+
+      - name: Run the live-module test suites
+        run: GODOT="$GITHUB_WORKSPACE/godot" ci/run-module-tests.sh
+
   whisper:
     runs-on: ubuntu-24.04
     steps:
