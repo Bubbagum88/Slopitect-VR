@@ -178,6 +178,8 @@ var _engine_stuck := false
 var _mouth_open := 0.0
 var _mouth_wide := 1.0
 var _drawn_mouth := Vector3(-1, -1, -1)
+var _drawn_eyes := Vector3(-1, -1, -1)  # eyes as last set (open, look x, look y)
+var _drawn_brows := Vector3(-1, -1, -1)  # brows as last set (height, lift, tilt)
 var _pages := PackedStringArray()
 var _page := 0
 var _page_left := 0.0
@@ -459,12 +461,20 @@ func _animate_face(delta: float, state: String) -> void:
 			_next_blink = randf_range(2.0, 5.0)
 	# Thinking looks up and to one side.
 	var look := Vector2(0.006, 0.008) if state == "thinking" else Vector2.ZERO
+	# Most frames the face is at rest: set the eyes and brows only when they move.
+	var brow_y: float = _face["brow_y"] + (0.004 if state == "thinking" else 0.0)
+	var eyes_now := Vector3(open, look.x, look.y)
+	var brows_now := Vector3(brow_y, _face["brow_lift"], _face["brow_tilt"])
+	if eyes_now.distance_squared_to(_drawn_eyes) < 1e-8 and brows_now.distance_squared_to(_drawn_brows) < 1e-6:
+		return
+	_drawn_eyes = eyes_now
+	_drawn_brows = brows_now
 	for i in _eyes.size():
 		var side := -1.0 if i == 0 else 1.0
 		_eyes[i].scale = Vector3(0.04, 0.05 * open, 0.015)
 		_eyes[i].position = Vector3(side * 0.045 + look.x, 0.02 + look.y, -BODY_SIZE / 2.0)
 		var lift: float = _face["brow_lift"] if i == 0 else 0.0
-		_brows[i].position = Vector3(side * 0.045, 0.058 + _face["brow_y"] + lift + (0.004 if state == "thinking" else 0.0), -BODY_SIZE / 2.0 - 0.002)
+		_brows[i].position = Vector3(side * 0.045, 0.058 + brow_y + lift, -BODY_SIZE / 2.0 - 0.002)
 		# The face looks out along -z, so the avatar's left is +x. A positive
 		# tilt turns each brow's inner end down.
 		_brows[i].rotation_degrees = Vector3(0, 0, side * _face["brow_tilt"])

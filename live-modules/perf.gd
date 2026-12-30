@@ -134,7 +134,7 @@ func lib_ready(lib) -> void:
 
 
 func _exit_tree() -> void:
-	_remove_markers()
+	_remove_markers(true)
 	if _xr != null and is_instance_valid(_xr):
 		for pair in [["session_begun", _apply], ["refresh_rate_changed", _refresh_changed], ["cpu_level_changed", _cpu_level_changed], ["gpu_level_changed", _gpu_level_changed]]:
 			if _xr.is_connected(pair[0], pair[1]):
@@ -209,11 +209,15 @@ func _add_pair(module_name: String, priority: int, physics_priority: int, kept: 
 	_pairs[module_name] = [before, after]
 
 
-func _remove_markers() -> void:
+# going: the module is being unloaded, perhaps as the app closes, when the
+# loader can't have children taken out; the markers then just go at the end
+# of the frame (they time nothing but themselves).
+func _remove_markers(going := false) -> void:
 	for pair in _pairs.values():
 		for marker in pair:
 			if is_instance_valid(marker):
-				marker.get_parent().remove_child(marker)
+				if not going:
+					marker.get_parent().remove_child(marker)
 				marker.queue_free()
 	_pairs.clear()
 	_layout = ""

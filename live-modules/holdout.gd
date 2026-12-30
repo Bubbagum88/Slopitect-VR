@@ -1915,10 +1915,12 @@ func _build_grid() -> void:
 		if box.position.y < 0.3:  # reaches the ground
 			_mark(Rect2(box.position.x, box.position.z, box.size.x, box.size.z).grow(BODY), _blocked, 1)
 	_out_fields.clear()
+	var outside := _walkable([])
 	for wnd in _map["windows"]:
 		var out := Vector3(wnd["out"][0], 0, wnd["out"][1])
 		var seed := _cell_of(Vector3(wnd["at"][0], 0, wnd["at"][1]) + out * 0.55)
-		_out_fields[wnd["id"]] = _field(seed, func(i): return _cell_room[i] == -1)
+		_out_fields[wnd["id"]] = _field(seed, outside)
+	_in_ok_open = []
 	_in_from = -2
 	_in_dirty = true
 
@@ -1946,10 +1948,31 @@ func _cell_middle(i: int) -> Vector3:
 	return Vector3(_grid_at.x + (i % _gw + 0.5) * CELL, 0.0, _grid_at.y + (i / _gw + 0.5) * CELL)
 
 
-# Steps from seed to each free cell where may(i) is true (-1: can't get there).
-func _field(seed: int, may: Callable) -> PackedInt32Array:
+# The cells a zombie may walk: free cells outside (open empty) or free cells
+# in the rooms open[room index] says are open.
+func _walkable(open: Array) -> PackedByteArray:
+	var ok := PackedByteArray()
+	ok.resize(_gw * _gh)
+	var inside := not open.is_empty()
+	for i in ok.size():
+		if _blocked[i] == 1:
+			continue
+		var r := _cell_room[i]
+		if inside:
+			if r >= 0 and open[r]:
+				ok[i] = 1
+		elif r == -1:
+			ok[i] = 1
+	return ok
+
+
+# Steps from seed to each cell where ok[i] is 1 (-1: can't get there). It's
+# made each time you step into another cell, so it's written out flat: no
+# lists or calls per cell.
+func _field(seed: int, ok: PackedByteArray) -> PackedInt32Array:
 	var dist := PackedInt32Array()
-	dist.resize(_gw * _gh)
+	var size := _gw * _gh
+	dist.resize(size)
 	dist.fill(-1)
 	if seed < 0:
 		return dist
@@ -1959,13 +1982,29 @@ func _field(seed: int, may: Callable) -> PackedInt32Array:
 	while head < queue.size():
 		var i := queue[head]
 		head += 1
+		var d := dist[i] + 1
 		var x := i % _gw
-		for n in [i - 1 if x > 0 else -1, i + 1 if x < _gw - 1 else -1, i - _gw, i + _gw]:
-			if n < 0 or n >= dist.size() or dist[n] != -1 or _blocked[n] == 1 or not may.call(n):
-				continue
-			dist[n] = dist[i] + 1
+		var n := i - 1
+		if x > 0 and dist[n] == -1 and ok[n] == 1:
+			dist[n] = d
+			queue.append(n)
+		n = i + 1
+		if x < _gw - 1 and dist[n] == -1 and ok[n] == 1:
+			dist[n] = d
+			queue.append(n)
+		n = i - _gw
+		if n >= 0 and dist[n] == -1 and ok[n] == 1:
+			dist[n] = d
+			queue.append(n)
+		n = i + _gw
+		if n < size and dist[n] == -1 and ok[n] == 1:
+			dist[n] = d
 			queue.append(n)
 	return dist
+
+
+var _in_ok := PackedByteArray()  # the cells inside you can be followed through, for the rooms in _in_ok_open
+var _in_ok_open := []
 
 
 func _make_in_field(cell: int) -> void:
@@ -1975,7 +2014,11 @@ func _make_in_field(cell: int) -> void:
 	var open := []
 	for ri in rooms.size():
 		open.append(open_rooms.has(rooms[ri]))
-	_in_field = _field(cell, func(i): return _cell_room[i] >= 0 and open[_cell_room[i]])
+	if open != _in_ok_open or _in_ok.size() != _gw * _gh:
+		_in_ok_open = open
+		_in_ok = _walkable(open) if open.has(true) else PackedByteArray()
+		_in_ok.resize(_gw * _gh)  # no room open: nowhere inside
+	_in_field = _field(cell, _in_ok)
 
 
 # Where to walk next on a field: the middle of the neighbouring cell nearest

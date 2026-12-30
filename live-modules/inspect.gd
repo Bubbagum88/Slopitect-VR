@@ -212,14 +212,23 @@ func _touch() -> void:
 		_lib.touch(self)
 
 
+var _drawn_box := AABB()
+
+
+# Runs each frame while the tool is chosen; the lines are made again only
+# when the box moves or changes size.
 func _draw_outline() -> void:
 	var node := _find(_selected)
 	var mesh := _outline.mesh as ImmediateMesh
-	mesh.clear_surfaces()
 	_outline.visible = _chosen and node != null and node.is_visible_in_tree()
 	if not _outline.visible:
+		mesh.clear_surfaces()
 		return
 	var box := _box(node).grow(0.01)
+	if box == _drawn_box and mesh.get_surface_count() > 0:
+		return  # it hasn't moved: the lines already there stay
+	_drawn_box = box
+	mesh.clear_surfaces()
 	mesh.surface_begin(Mesh.PRIMITIVE_LINES)
 	for a in 8:
 		for axis in 3:

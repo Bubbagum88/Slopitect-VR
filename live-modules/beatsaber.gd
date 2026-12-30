@@ -159,6 +159,8 @@ const POOL_POPS := 8
 const HALF_LIFE := 0.6
 const POP_LIFE := 0.8
 const TRAIL_LEN := 10
+const ORDER_RIGHT_FIRST := ["right", "left"]  # which blade is tried first for a note (no list made per note)
+const ORDER_LEFT_FIRST := ["left", "right"]
 const HISTORY := 16              # tip positions kept per hand (about 0.2 s)
 const SWEEP_STEPS := 4           # blade positions tried between two frames
 const JUMP := 0.6                # a tip moving more than this in one frame jumped (lost tracking)
@@ -2501,7 +2503,7 @@ func _move_and_cut(delta: float) -> void:
 # then the other one if it swung hard (and any blade for a bomb).
 func _which_blade(a: Dictionary, moved: float) -> String:
 	var own := "right" if a["hand"] == "r" else "left"
-	var order := [own, "left" if own == "right" else "right"] if a["kind"] == "note" else ["right", "left"]
+	var order: Array = (ORDER_RIGHT_FIRST if own == "right" else ORDER_LEFT_FIRST) if a["kind"] == "note" else ORDER_RIGHT_FIRST
 	for side in order:
 		if not _blade.has(side):
 			continue
@@ -2768,14 +2770,27 @@ func _update_trail(side: String, base: Vector3, tip: Vector3) -> void:
 		return
 	var col: Color = t["color"]
 	im.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	# Two triangles a step, vertex by vertex: no lists made for each one
+	# (this runs for both sabers every frame of a song).
 	for i in range(1, pts.size()):
 		var a: Array = pts[i - 1]
 		var b: Array = pts[i]
 		var ca := Color(col.r, col.g, col.b, 0.6 * (1.0 - float(i - 1) / TRAIL_LEN))
 		var cb := Color(col.r, col.g, col.b, 0.6 * (1.0 - float(i) / TRAIL_LEN))
-		for v in [[ca, a[0]], [ca, a[1]], [cb, b[0]], [ca, a[1]], [cb, b[1]], [cb, b[0]]]:
-			im.surface_set_color(v[0])
-			im.surface_add_vertex(v[1])
+		var a_base: Vector3 = a[0]
+		var a_tip: Vector3 = a[1]
+		var b_base: Vector3 = b[0]
+		var b_tip: Vector3 = b[1]
+		im.surface_set_color(ca)
+		im.surface_add_vertex(a_base)
+		im.surface_add_vertex(a_tip)
+		im.surface_set_color(cb)
+		im.surface_add_vertex(b_base)
+		im.surface_set_color(ca)
+		im.surface_add_vertex(a_tip)
+		im.surface_set_color(cb)
+		im.surface_add_vertex(b_tip)
+		im.surface_add_vertex(b_base)
 	im.surface_end()
 
 

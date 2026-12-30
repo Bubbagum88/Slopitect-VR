@@ -58,6 +58,7 @@ The modules each test loads, in order (the order matters: some load lib last on 
 | `zz_textures.gd` | `lib save projects tools textures zz_textures` |
 | `zz_tool_front.gd` | `controls vrui tools paths lib tool_front zz_tool_front` |
 | `zz_tools.gd` | `lib controls vrui save projects tools zz_tools` |
+| `zz_vrui.gd` | `controls vrui lib zz_vrui` |
 | `zz_undo.gd` | `lib controls vrui tools inspect shapes physics grab multi doors textures prefabs zz_undo` |
 | `zz_voice.gd` | `controls vrui tts vtt lib pause zz_voice` |
 | `zz_vrui.gd` | `controls vrui lib zz_vrui` |

@@ -104,13 +104,8 @@ func hand_info() -> Dictionary:
 # --- Each frame ---------------------------------------------------------------------
 
 func _process(delta: float) -> void:
-	var now := Time.get_ticks_msec() / 1000.0
-	for hand in ["left", "right"]:
-		var trail: Array = _trail[hand]
-		# In the play area, so walking with the thumbstick isn't a flick.
-		trail.append([now, _origin().to_local((ctx[hand] as Node3D).global_position)])
-		if trail.size() > SPEED_FRAMES:
-			trail.pop_front()
+	if _mode == "held":
+		_track(_hand)  # only the holding hand's speed is ever asked for (letting go)
 	var root := _root()
 	if root == null:
 		_mode = "free"
@@ -159,8 +154,9 @@ func _process(delta: float) -> void:
 # A light buzz when a hand starts pointing at the avatar, so you know a grip
 # will take it.
 func _tick_aim(root: Node3D) -> void:
+	var middle := _middle(root) if _mode != "held" else Vector3.ZERO  # once a frame, not once a hand
 	for hand in ["left", "right"]:
-		var aimed := _mode != "held" and _can_take(hand, root)
+		var aimed := _mode != "held" and _can_take(hand, root, middle)
 		if aimed and not _aimed[hand]:
 			_pulse(hand, 0.15, 0.03)
 		_aimed[hand] = aimed
@@ -203,10 +199,11 @@ func on_action(action: String, down: bool) -> bool:
 
 # Whether the hand reaches the avatar or points at it (a stowed one only by
 # reaching your hip).
-func _can_take(hand: String, root: Node3D) -> bool:
+func _can_take(hand: String, root: Node3D, middle := Vector3.INF) -> bool:
 	var controller := ctx[hand] as Node3D
 	var at := controller.global_position
-	var middle := _middle(root)
+	if middle == Vector3.INF:
+		middle = _middle(root)
 	if _mode == "holstered":
 		return at.distance_to(_hip(_side)) <= HIP_REACH
 	if at.distance_to(middle) <= REACH * maxf(_scale, 0.5):
@@ -221,6 +218,8 @@ func _can_take(hand: String, root: Node3D) -> bool:
 func _take(hand: String, root: Node3D) -> void:
 	_mode = "held"
 	_hand = hand
+	_trail[hand].clear()
+	_track(hand)
 	_at_hip = ""
 	_fly = {"from": root.global_position, "t": 0.0, "seconds": PULL_SECONDS, "scale_from": _scale}
 	_pulse(hand, 0.3, 0.05)
@@ -382,6 +381,15 @@ func _pulse(hand: String, strength: float, seconds: float) -> void:
 	var controls: SlopitectModule = _lib.module("controls") if _lib else null
 	if controls:
 		controls.call("pulse", hand, strength, seconds)
+
+
+# Remembers where a hand is now, for its speed: in the play area, so walking
+# with the thumbstick isn't a flick.
+func _track(hand: String) -> void:
+	var trail: Array = _trail[hand]
+	trail.append([Time.get_ticks_msec() / 1000.0, _origin().to_local((ctx[hand] as Node3D).global_position)])
+	if trail.size() > SPEED_FRAMES:
+		trail.pop_front()
 
 
 func _hand_speed(hand: String) -> Vector3:
