@@ -23,6 +23,7 @@ The modules each test loads, in order (the order matters: some load lib last on 
 | `zz_controls.gd` | `controls lib landscape zz_controls` |
 | `zz_doors.gd` | `lib save projects tools doors zz_doors` |
 | `zz_gaps.gd` | `lib controls vrui tools inspect shapes physics grab multi doors textures joints save projects prefabs zz_gaps` (FRESH=1 after an APK change: it checks objects.gd) |
+| `zz_gloamdeep.gd` | `lib controls vrui audio gloamdeep zz_gloamdeep` (PICTURE=1 SHOTS=folder saves the screen's view and map) |
 | `zz_grab.gd` | `lib tools grab zz_grab` |
 | `zz_hands.gd` | `hands lib controls zz_hands` |
 | `zz_holdout.gd` | `lib controls vrui save projects audio holdout zz_holdout` |

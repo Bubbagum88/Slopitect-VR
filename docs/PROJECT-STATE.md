@@ -172,6 +172,14 @@ Connecting to the headset over Wi-Fi, syncing modules and reading the log:
   2026-12-30): PC-tested only (zz_soular 143/143; rivals played 12 years on
   three galaxies, a Breakthrough came in year 11 to 12). Needs the headset
   test: reading the Research window and the card's Buildings tab.
+- **Gloamdeep** (`gloamdeep.gd`, the grid dungeon crawler, step 1 of 4,
+  2026-12-30): PC-tested only (zz_gloamdeep 48/48). Step 1 is the crawl:
+  ten seeded 20 x 20 floors, the screen and window, steps and turns on the
+  sticks (controls.gd's new `hold_moving` keeps them from walking you),
+  doors, hidden doors, stairs, the graph-paper map. Needs the headset
+  test: stick steps and turns, where the screen sits over the window, how
+  the pixel look reads. Steps 2 to 4 (party making and town, fights and
+  spells, depth) to come.
 - **Not started:** more shapes (lathe, extrude),
   an asset library, a safe browser, the game-asset extraction catalogue
   (drafted, never committed).
