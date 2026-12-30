@@ -23,7 +23,10 @@ extends SlopitectModule
 # wav mp3), model (glb gltf fbx obj), text, archive, other. Pictures get a
 # thumbnail; sounds play through audio.gd straight from the source; a
 # picture goes onto the shape picked with Inspect through textures.gd
-# (copied as a PNG under downloads/extracted/). Only generic file formats:
+# (copied as a PNG under downloads/extracted/); a glb, gltf or fbx model is
+# copied out (a gltf with the files it points to) and placed in front of you
+# through assets.gd (assets_place file), saved with the world like its own
+# models. Only generic file formats:
 # nothing here knows any one game's or engine's own pack format.
 #
 # The work (listing, thumbnails, extracting) runs on a worker thread, one
@@ -84,6 +87,7 @@ var _serial := 0  # which job's answer is current (a stopped one's is dropped)
 var _thumb_failed := {}  # thumbnail path -> true: not a picture it can read
 var _thumb_wanted := {}  # entry index -> true, made on the next thumbnail job
 var _shown_page := ""
+var _place_after := ""  # a model to place once its copy job is done (its path under extract/out/)
 
 
 func setup() -> String:
@@ -345,6 +349,8 @@ func _do(request: Dictionary) -> Dictionary:
 			return _play()
 		"texture":
 			return _texture()
+		"place":
+			return _place()
 		"extract":
 			var reply := _run_command({"kind": _kind})
 			if not reply.get("ok", false):
@@ -353,7 +359,7 @@ func _do(request: Dictionary) -> Dictionary:
 		"stop":
 			_cancel = true
 			return {"ok": true}
-	return {"ok": false, "error": "\"act\" must be toggle, show, hide, open, page, kind, pick, play, texture, extract or stop"}
+	return {"ok": false, "error": "\"act\" must be toggle, show, hide, open, page, kind, pick, play, texture, place, extract or stop"}
 
 
 func _play() -> Dictionary:
@@ -393,6 +399,63 @@ func _texture() -> Dictionary:
 		return {"ok": false, "error": "couldn't write downloads/" + relative}
 	var reply := _run({"cmd": "textures_apply", "names": [selected], "texture": relative})
 	_say("Put on %s." % selected if reply.get("ok", false) else "textures_apply: %s" % reply.get("error", "?"))
+	return reply
+
+
+# The picked model, copied out (with the files a .gltf points to) and placed
+# in front of you through assets.gd once the copy is done.
+func _place() -> Dictionary:
+	if _picked < 0 or _picked >= _entries.size() or _entries[_picked]["kind"] != "model":
+		return {"ok": false, "error": "pick a model first"}
+	var e: Dictionary = _entries[_picked]
+	if not e["ext"] in ["glb", "gltf", "fbx"]:
+		_say("Only glb, gltf and fbx models can be placed.")
+		return {"ok": false, "error": "%s can't be placed (glb, gltf and fbx can)" % e["n"]}
+	if _lib == null or _lib.module("assets") == null:
+		_say("Load assets.gd to place models.")
+		return {"ok": false, "error": "placing needs assets.gd"}
+	var chosen := [_picked]
+	if e["ext"] == "gltf":
+		chosen.append_array(_gltf_files(e))
+	var problem := _start("extract", _extract_job.bind(_entries.duplicate(true), chosen, _out_folder()))
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	_place_after = _safe_segment(_source) + "/" + _safe_path(e["n"], e["ext"])
+	var pending := SlopitectPending.new()
+	_job_pending = pending
+	return {"ok": true, "wait": pending}
+
+
+# The entries a .gltf points to (its buffers and pictures), by their uris.
+func _gltf_files(gltf: Dictionary) -> Array:
+	var data = JSON.parse_string(bytes(gltf).get_string_from_utf8())
+	var out := []
+	if typeof(data) != TYPE_DICTIONARY:
+		return out
+	var folder: String = gltf["n"].get_base_dir()
+	for list in ["buffers", "images"]:
+		for item in data.get(list, []) if typeof(data.get(list)) == TYPE_ARRAY else []:
+			var uri = item.get("uri", "") if typeof(item) == TYPE_DICTIONARY else ""
+			if typeof(uri) != TYPE_STRING or uri.is_empty() or uri.begins_with("data:"):
+				continue
+			var wanted: String = (folder + "/" + uri.uri_decode()).simplify_path() if not folder.is_empty() else uri.uri_decode().simplify_path()
+			for i in _entries.size():
+				if _entries[i]["n"] == wanted:
+					out.append(i)
+					break
+	return out
+
+
+func _place_now(file: String) -> Dictionary:
+	var at := Vector3(0, 0, -1.5)
+	var camera := ctx.get("camera") as Node3D
+	if camera:
+		var forward := -camera.global_transform.basis.z
+		forward.y = 0.0
+		at = camera.global_position + (forward.normalized() if forward.length() > 0.01 else Vector3.FORWARD) * 1.5
+		at.y = maxf(0.0, camera.global_position.y - 0.6)
+	var reply := _run({"cmd": "assets_place", "file": file, "position": [at.x, at.y, at.z]})
+	_say("Placed %s." % reply["placed"]["name"] if reply.get("ok", false) else "assets_place: %s" % reply.get("error", "?"))
 	return reply
 
 
@@ -450,6 +513,10 @@ func _job_finished(serial: int, result: Dictionary) -> void:
 			_say("Copied %d files to extract/out/%s%s" % [result["count"], _safe_segment(_source), ", %d failed" % result["failed"] if result["failed"] else ""])
 			reply = {"ok": true, "count": result["count"], "failed": result["failed"], "folder": result["folder"], "problems": result["problems"].slice(0, 20)}
 			extracted.emit(_source, result["count"], result["folder"])
+			if not _place_after.is_empty():
+				var file := _place_after
+				_place_after = ""
+				reply = _place_now(file)
 		"thumbs":
 			var ui := _ui()
 			for path in result["failed"]:
@@ -1194,6 +1261,9 @@ func _files_elements(width: float) -> Array:
 				actions.append({"type": "button", "id": "f_play", "label": "Play", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "play"}})
 			"image":
 				actions.append({"type": "button", "id": "f_texture", "label": "On shape", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "texture"}})
+			"model":
+				if _entries[_picked]["ext"] in ["glb", "gltf", "fbx"]:
+					actions.append({"type": "button", "id": "f_place", "label": "Place", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "place"}})
 	if _task != -1:
 		actions.append({"type": "button", "id": "f_stop", "label": "Stop", "size": NAV_BUTTON, "color": "danger", "action": {"cmd": "extract_do", "act": "stop"}})
 	var out := [{"type": "row", "id": "f_top", "page": "Files", "children": top}]

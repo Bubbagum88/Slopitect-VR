@@ -256,8 +256,11 @@ func _put_models(models: Array) -> PackedStringArray:
 	for model in models:
 		if typeof(model) != TYPE_DICTIONARY:
 			continue
-		var reply := _run({"cmd": "assets_place", "id": model.get("id"), "resolution": model.get("resolution"), "name": model.get("name"),
-			"position": model.get("position"), "rotation": model.get("rotation"), "scale": model.get("scale")})
+		var request := {"cmd": "assets_place", "id": model.get("id"), "resolution": model.get("resolution"), "name": model.get("name"),
+			"position": model.get("position"), "rotation": model.get("rotation"), "scale": model.get("scale")}
+		if model.has("file"):
+			request["file"] = model["file"]  # copied out by the extractor
+		var reply := _run(request)
 		if not reply.get("ok", false):
 			problems.append("model %s: %s" % [model.get("name"), reply.get("error")])
 	return problems

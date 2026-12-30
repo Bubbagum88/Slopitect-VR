@@ -76,8 +76,8 @@ All of them reply with `ok` and an `error` that says what was wrong.
    then turn it off. `{"thumbnails": false}` stops making tile pictures.
 7. `extract_do` drives the window the person sees: `{"act": "show"}`,
    `"open"` with `source`, `"kind"` with `kind`, `"pick"` with `index`,
-   `"play"`, `"texture"`, `"extract"` (the kind shown), `"stop"` (stops a
-   long job), `"hide"`.
+   `"play"`, `"texture"`, `"place"`, `"extract"` (the kind shown), `"stop"`
+   (stops a long job), `"hide"`.
 
 Only one job runs at a time. A reply saying it's busy means wait, check
 `extract_status`, or `extract_do {"act": "stop"}` if the person wants it
@@ -95,9 +95,15 @@ stopped.
   so it's saved with the world. For more shapes, call `textures_apply` with
   that same `downloads/` path (the reply of `textures_status` shows it).
   This needs textures.gd and inspect.gd.
-- **Models** are listed and copied out but can't be placed in the world
-  yet (assets.gd only places its own downloads). Say so rather than trying
-  to load them some other way.
+- **A model in the world** (glb, gltf, fbx): `extract_do {"act": "pick",
+  "index": N}` on it, then `extract_do {"act": "place"}`. It's copied out
+  (a .gltf with the .bin and pictures it points to) and placed about 1.5 m
+  in front of the person through assets.gd, and it's saved with the world.
+  Then move it with `assets_move` like any placed model (`assets_placed`
+  lists it, with its `file`). Or, after `extract_run` has copied it, call
+  `assets_place {"file": "SOURCE/..."}` with its path under `extract/out/`.
+  OBJ files are copy-only (Godot can't load them while running). This needs
+  assets.gd.
 - **Text** (json, xml, cfg...): copy it out, then read it with
   `files_read` on its `extract/out/...` path, in parts if it's big.
 

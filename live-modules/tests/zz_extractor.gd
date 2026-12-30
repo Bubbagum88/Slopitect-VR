@@ -1,6 +1,6 @@
 extends SlopitectModule
 # Headless checks for extractor.gd. Run:
-#   tests/run.sh controls vrui audio lib tools inspect textures extractor zz_extractor
+#   tests/run.sh controls vrui audio lib tools inspect textures assets extractor zz_extractor
 # It makes its own sources (pictures and sounds drawn here, packed into a zip,
 # a zip inside it, a tar.gz and a folder): no outside files are needed.
 var _fails := 0
@@ -94,6 +94,33 @@ func _write(path: String, data: PackedByteArray) -> void:
 	f.close()
 
 
+# A small box as a .glb, and as a .gltf with its .bin beside it.
+func _models() -> Dictionary:
+	var root := Node3D.new()
+	var box := MeshInstance3D.new()
+	box.mesh = BoxMesh.new()
+	box.name = "Box"
+	root.add_child(box)
+	box.owner = root
+	var doc := GLTFDocument.new()
+	var state := GLTFState.new()
+	doc.append_from_scene(root, state)
+	var glb := doc.generate_buffer(state)
+	var dir := OS.get_user_data_dir() + "/zz_gltf"
+	DirAccess.make_dir_recursive_absolute(dir)
+	var doc2 := GLTFDocument.new()
+	var state2 := GLTFState.new()
+	doc2.append_from_scene(root, state2)
+	doc2.write_to_filesystem(state2, dir + "/crate.gltf")
+	root.free()
+	var out := {"glb": glb, "gltf": FileAccess.get_file_as_bytes(dir + "/crate.gltf")}
+	for f in DirAccess.get_files_at(dir):
+		if f.ends_with(".bin"):
+			out["bin_name"] = f
+			out["bin"] = FileAccess.get_file_as_bytes(dir + "/" + f)
+	return out
+
+
 func _names() -> Array:
 	return ctx["modules"].module("extractor").entries().map(func(e): return e["n"])
 
@@ -129,7 +156,9 @@ func _go() -> void:
 	_zip(inner_path, {"deep/blue.png": blue})
 	var inner := FileAccess.get_file_as_bytes(inner_path)
 	DirAccess.remove_absolute(inner_path)
+	var models := _models()
 	_zip(_home + "/extract/in/pack.apk", {
+		"models/box.glb": models["glb"], "models/crate/crate.gltf": models["gltf"], "models/crate/" + models.get("bin_name", "none.bin"): models.get("bin", PackedByteArray()),
 		"res/tex/red.png": red, "res/snd/beep.wav": wav, "assets/blob.bin": blob,
 		"assets/inner.zip": inner, "assets/noname": red, "../evil.png": red, "notes.txt": "hello".to_utf8_buffer(),
 	})
@@ -227,6 +256,26 @@ func _go() -> void:
 	var copied := "%s/downloads/extracted/pack.apk/%s.png" % [_home, ex._key(_entry("red.png"))]
 	_check("On shape puts the picture on the picked shape", r.get("ok", false) and FileAccess.file_exists(copied), r)
 	_check("textures.gd has it", JSON.stringify(await _r({"cmd": "textures_status"})).contains("extracted/pack.apk/"))
+	# Placing models through assets.gd.
+	index = ex.entries().find(_entry("models/box.glb"))
+	await _r({"cmd": "extract_do", "act": "pick", "index": index})
+	r = await _r({"cmd": "extract_do", "act": "place"})
+	var placed: Array = (await _r({"cmd": "assets_placed"})).get("placed", [])
+	_check("Place puts a glb in the world", r.get("ok", false) and placed.size() == 1 and placed[0].get("file") == "pack.apk/pack.apk.d/models/box.glb", [r, placed])
+	_check("the placed glb has its mesh", ctx["world"].find_child("Box", true, false) != null)
+	index = ex.entries().find(_entry("crate/crate.gltf"))
+	await _r({"cmd": "extract_do", "act": "pick", "index": index})
+	r = await _r({"cmd": "extract_do", "act": "place"})
+	_check("a gltf's .bin is copied with it", models.has("bin_name") and FileAccess.file_exists(out + "/pack.apk.d/models/crate/" + models.get("bin_name", "")), models.get("bin_name"))
+	_check("Place puts a gltf in the world", r.get("ok", false) and r.get("placed", {}).get("name") == "crate_1", r)
+	var moved := await _r({"cmd": "assets_move", "name": "crate_1", "position": [1, 0, -2]})
+	_check("placed models move like any", moved.get("ok", false) and moved["placed"].get("file") == "pack.apk/pack.apk.d/models/crate/crate.gltf", moved)
+	r = await _r({"cmd": "assets_place", "file": "../files.json"})
+	_check("assets_place file stays in extract/out", not r.get("ok", true), r)
+	r = await _r({"cmd": "assets_place", "file": "pack.apk/pack.apk.d/res/tex/red.png"})
+	_check("assets_place file must be a model", not r.get("ok", true), r)
+	index = ex.entries().find(_entry("res/tex/red.png"))
+	await _r({"cmd": "extract_do", "act": "pick", "index": index})
 	r = await _r({"cmd": "extract_do", "act": "toggle"})
 	_check("toggle closes", not (await _r({"cmd": "ui_get", "id_panel": "extractor"}))["panel"]["visible"])
 
