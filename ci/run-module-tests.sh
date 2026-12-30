@@ -2,12 +2,15 @@
 # Runs every live-module test suite (live-modules/tests/zz_*.gd) headless in
 # Godot 4.7.2 and fails if any suite fails or does not report a result.
 #
-# Each zz_ test carries its own invocation in a comment, e.g.
-#   # ... Run: tests/run.sh lib controls vrui save projects audio soular zz_soular
-# This driver pulls that `tests/run.sh ... zz_NAME` out of each file and runs
-# it through live-modules/tests/run.sh (which imports the project once, then
-# boots the game headless so the suite prints `PASS`/`FAIL` lines and a final
-# `RESULT N passed, M failed` line).
+# Each zz_ test is run with a particular set of modules. The module set comes
+# from one of two places, in this order:
+#   1. the file's own `tests/run.sh ... zz_NAME` invocation in a comment, or
+#   2. its row in live-modules/tests/README.md's "| Test | Run with |" table
+#      (some tests, e.g. zz_ui_hookups, declare the set only there).
+# The chosen invocation runs through live-modules/tests/run.sh (which imports
+# the project once, then boots the game headless so the suite prints
+# `PASS`/`FAIL` lines and a final `RESULT N passed, M failed` line).
+# A test with no invocation in either place is a failure: say how to run it.
 #
 # Usage:  GODOT=/path/to/Godot_v4.7.2-stable_linux.x86_64 ci/run-module-tests.sh
 # A single suite name limits the run:  ci/run-module-tests.sh zz_soular
@@ -16,6 +19,14 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 : "${GODOT:?set GODOT to the Godot 4.7.2 binary}"
 RUN="$REPO/live-modules/tests/run.sh"
 TESTS="$REPO/live-modules/tests"
+README="$TESTS/README.md"
+
+# The module list for a test, from its README "| `zz_NAME.gd` | `<cmd>` |" row
+# (the first backtick-quoted command in the second cell). Empty if no row.
+readme_cmd() {
+	grep -E "^\| \`$1\.gd\` \| \`" "$README" 2>/dev/null | head -1 \
+		| sed -E 's/^\| `[^`]*\.gd` \| `([^`]*)`.*/\1/'
+}
 
 only=${1:-}
 # Space-separated suite names to run but not fail the build on (a known-flaky
@@ -30,14 +41,18 @@ flaky=()
 for f in "$TESTS"/zz_*.gd; do
 	name=$(basename "$f" .gd)
 	[ -n "$only" ] && [ "$name" != "$only" ] && continue
-	# The run.sh invocation, taken straight from the file (handles the two
-	# tests whose command sits on the line after `Run:`, and `net=net_stub`).
+	# The run.sh invocation: from the file (handles the two tests whose command
+	# sits on the line after `Run:`, and `net=net_stub`), else the README row.
 	inv=$(grep -oE "tests/run\.sh [a-zA-Z0-9_= ]*${name}( |\$)" "$f" | head -1)
-	if [ -z "$inv" ]; then
-		echo "FAIL $name  (no 'tests/run.sh ... $name' invocation found in the file)"
+	if [ -n "$inv" ]; then
+		args=${inv#tests/run.sh }
+	else
+		args=$(readme_cmd "$name")
+	fi
+	if [ -z "$args" ]; then
+		echo "FAIL $name  (no 'tests/run.sh ... $name' line in the file and no README row — add one)"
 		fail=$((fail + 1)); failed+=("$name"); continue
 	fi
-	args=${inv#tests/run.sh }
 	out=$(GODOT="$GODOT" bash "$RUN" $args 2>&1)
 	code=$?
 	result=$(printf '%s\n' "$out" | grep -E "^RESULT " | tail -1)
