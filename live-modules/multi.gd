@@ -17,6 +17,7 @@ const NO_COLOR := Color(0.2, 0.9, 1.0)
 var _selection := []  # names
 var _groups := {}  # group name -> Array of member names
 var _last := {}  # member name -> Transform3D last seen
+var _nodes := {}  # member name -> its node, kept between frames (_member)
 var _chosen := false
 var _outline: MeshInstance3D
 var _file := ""  # "" until lib is there
@@ -80,23 +81,31 @@ func _process(_delta: float) -> void:
 	_draw_outline()
 
 
+# Keeps each group together: when one member moved (or one is in a hand),
+# the others follow it. Members are held as nodes between frames, and a
+# group nothing moved in costs one transform check per member.
 func _physics_process(_delta: float) -> void:
 	var held: Array = _grab.call("held") if is_instance_valid(_grab) else []
 	for g in _groups:
-		var nodes := []
+		var nodes: Array[Node3D] = []
 		var moved: Node3D = null
 		var moved_count := 0
 		var leader: Node3D = null  # a member in a hand leads, whatever else moved
-		for m in _groups[g]:
-			var n := _find(m)
+		for m: String in _groups[g]:
+			var n := _member(m)
 			if n == null:
 				continue
 			nodes.append(n)
-			if _last.has(m) and not (_last[m] as Transform3D).is_equal_approx(n.global_transform):
+			var last = _last.get(m)
+			if last == null:
+				_last[m] = n.global_transform  # first seen: nothing to follow yet
+			elif not (last as Transform3D).is_equal_approx(n.global_transform):
 				moved_count += 1
 				moved = n
 				if leader == null and n in held:
 					leader = n
+		if moved_count == 0:
+			continue
 		if leader != null:
 			moved = leader
 			moved_count = 1
@@ -107,6 +116,19 @@ func _physics_process(_delta: float) -> void:
 					n.global_transform = change * n.global_transform
 		for n in nodes:
 			_last[String(n.name)] = n.global_transform
+
+
+# A group member's node, kept from the last frame while it's still that thing.
+func _member(node_name: String) -> Node3D:
+	var node = _nodes.get(node_name)
+	if node != null and is_instance_valid(node) and node.is_inside_tree() and node.name == node_name:
+		return node
+	node = _find(node_name)
+	if node:
+		_nodes[node_name] = node
+	else:
+		_nodes.erase(node_name)
+	return node
 
 
 # --- For other modules ---------------------------------------------------------------
@@ -321,6 +343,7 @@ func _draw_outline() -> void:
 func _load() -> void:
 	_groups.clear()
 	_last.clear()
+	_nodes.clear()
 	var data = _lib.read_json(_file)
 	if typeof(data) == TYPE_DICTIONARY:
 		for g in data:
@@ -454,6 +477,7 @@ func _undo(label: String, before: Dictionary) -> void:
 func _put_groups(groups: Dictionary) -> void:
 	_groups = groups.duplicate(true)
 	_last.clear()  # seen afresh, so nothing counts as moved
+	_nodes.clear()
 	for g in _groups:
 		for m in _groups[g]:
 			var node := _find(m)

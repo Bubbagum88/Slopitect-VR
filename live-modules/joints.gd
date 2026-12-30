@@ -58,7 +58,9 @@ var _type := "hinge"
 var _axis := "normal"
 var _first := {}  # the connect tool's first pick: {name, position, normal, point}
 var _chosen := false
-var _drawn_marks := []  # the lines the marks mesh has now
+var _marks_seen := []  # what the marks were drawn from (things' places, joints, the pick)
+var _marks_points := {}  # thing name -> its attach points for the marks (_local_points)
+var _shapes: SlopitectModule
 var _marks: MeshInstance3D
 var _triangles := {}  # mesh instance id -> TriangleMesh, for pointing
 var _lib: SlopitectModule
@@ -128,9 +130,12 @@ func lib_ready(lib) -> void:
 	_lib = lib
 	if lib == null:
 		_physics = null
+		_shapes = null
 		return
 	_load_prefs()
 	lib.watch(self, "physics", _physics_here, _physics_gone)
+	lib.watch(self, "shapes", _shapes_here, _shapes_gone)
+	lib.follow(self, "shapes", "shape_changed", _shape_changed)
 	_update_running()
 
 
@@ -142,6 +147,16 @@ func _physics_gone(_old) -> void:
 	_physics = null
 
 
+func _shapes_here(shapes: SlopitectModule) -> void:
+	_shapes = shapes if shapes.has_method("attach_points") else null
+	_marks_points.clear()
+
+
+func _shapes_gone(_old) -> void:
+	_shapes = null
+	_marks_points.clear()
+
+
 # Joints to keep: each physics frame. Marks to show: each frame.
 func _update_running() -> void:
 	set_physics_process(not _joints.is_empty())
@@ -149,7 +164,7 @@ func _update_running() -> void:
 	set_process(marks)
 	if not marks:
 		(_marks.mesh as ImmediateMesh).clear_surfaces()
-		_drawn_marks = []
+		_marks_seen = []
 		_marks.visible = false
 
 
@@ -264,18 +279,9 @@ func _open() -> void:
 
 # --- Things ------------------------------------------------------------------------
 
-# Anything built in the world: the World node's children, and the placed
-# models under World/PolyHaven.
+# Every shape, placed model and app piece (lib's; none without it).
 func _things() -> Array:
-	var found := []
-	for child in (ctx["world"] as Node3D).get_children():
-		if child.name == "PolyHaven":
-			for model in child.get_children():
-				if model is Node3D:
-					found.append(model)
-		elif child is Node3D:
-			found.append(child)
-	return found
+	return _lib.things() if _lib else []
 
 
 func _find(node_name) -> Node3D:
@@ -299,6 +305,7 @@ func _pick() -> Dictionary:
 	var direction := -hand.global_basis.z.normalized()
 	var best := {}
 	var best_distance := REACH
+	var still := {}  # the meshes in the world now: the kept triangles of others go
 	for thing: Node3D in _things():
 		if not thing.is_visible_in_tree():
 			continue
@@ -308,9 +315,8 @@ func _pick() -> Dictionary:
 			if mesh.mesh == null or not mesh.is_visible_in_tree():
 				continue
 			var key := mesh.mesh.get_instance_id()
-			if not _triangles.has(key):
-				_triangles[key] = mesh.mesh.generate_triangle_mesh()
-			var triangles: TriangleMesh = _triangles[key]
+			var triangles: TriangleMesh = _triangles[key] if _triangles.has(key) else mesh.mesh.generate_triangle_mesh()
+			still[key] = triangles
 			if triangles == null:
 				continue
 			var to_local := mesh.global_transform.affine_inverse()
@@ -325,6 +331,7 @@ func _pick() -> Dictionary:
 					normal = -normal  # the inside of a face
 				best_distance = distance
 				best = {"name": String(thing.name), "position": at, "normal": normal, "point": ""}
+	_triangles = still
 	if best.is_empty():
 		return best
 	var node := _find(best["name"])
@@ -399,9 +406,10 @@ func _clamp(joint: Dictionary, value: float) -> float:
 func _physics_process(delta: float) -> void:
 	for joint in _joints:
 		var live: Dictionary = _live[joint["id"]]
-		var frame = _world_frame(joint)
-		var b := _find(joint["b"])
-		if frame == null or b == null or not b.is_inside_tree():
+		var a := _kept(live, "a_node", joint["a"])
+		var frame = joint["frame"] if joint["a"].is_empty() else (_pose(a) * joint["frame"] if a else null)
+		var b := _kept(live, "b_node", joint["b"])
+		if frame == null or b == null:
 			_drop_engine(live)  # waits for the thing to come back
 			continue
 		var body := _body(b)
@@ -412,7 +420,7 @@ func _physics_process(delta: float) -> void:
 				# A base without physics was carried or moved: b comes along
 				# as it is, rather than being yanked after it by the joint.
 				var proxy: Node3D = live["proxy"]
-				var base_pose := _pose(_find(joint["a"]))
+				var base_pose := _pose(a)
 				if not base_pose.is_equal_approx(proxy.global_transform):
 					var carry := base_pose * proxy.global_transform.affine_inverse()
 					proxy.global_transform = base_pose
@@ -425,9 +433,14 @@ func _physics_process(delta: float) -> void:
 		else:
 			_drop_engine(live)
 		# b follows the base: moved by a hand or a command, it keeps only
-		# what the joint allows; otherwise the motor moves it.
+		# what the joint allows; otherwise the motor moves it. Nothing moved
+		# and no motor: b is already where it should be.
+		var b_moved := held or not b.global_transform.is_equal_approx(live.get("written", Transform3D()))
+		if not b_moved and joint["motor"] == 0.0 and live.has("frame") and (frame as Transform3D).is_equal_approx(live["frame"]):
+			continue
+		live["frame"] = frame
 		if joint["type"] != "fixed":
-			if held or not b.global_transform.is_equal_approx(live.get("written", Transform3D())):
+			if b_moved:
 				var measured := _measure(joint, frame, _pose(b))
 				joint["value"] = measured[0]
 				joint["turn"] = measured[1]
@@ -437,6 +450,21 @@ func _physics_process(delta: float) -> void:
 		var pose: Transform3D = frame * _move_of(joint) * joint["rest"]
 		b.global_transform = Transform3D(pose.basis * Basis.from_scale(b.global_basis.get_scale()), pose.origin)
 		live["written"] = b.global_transform
+
+
+# A joint's thing (a_node or b_node), kept between frames while it's still
+# that thing in the world; null while it's gone.
+func _kept(live: Dictionary, key: String, node_name: String) -> Node3D:
+	if node_name.is_empty():
+		return null
+	var node = live.get(key)
+	if node != null and is_instance_valid(node) and node.is_inside_tree() and node.name == node_name:
+		return node
+	node = _find(node_name)
+	if node != null and not node.is_inside_tree():
+		node = null
+	live[key] = node
+	return node
 
 
 # The engine's joint for a dynamic b; made again when either body changes.
@@ -612,9 +640,8 @@ func _take(id: String) -> Dictionary:
 # added here, which win on the same id. Both are in the thing's own space.
 func _points_of(node_name: String) -> Dictionary:
 	var out := {}
-	var shapes: SlopitectModule = ctx["modules"].module("shapes")
-	if shapes and shapes.has_method("attach_points") and _find(node_name) != null:
-		var given = shapes.call("attach_points", node_name)
+	if is_instance_valid(_shapes) and _find(node_name) != null:
+		var given = _shapes.call("attach_points", node_name)
 		if typeof(given) == TYPE_ARRAY:
 			for p in given:
 				if typeof(p) == TYPE_DICTIONARY and typeof(p.get("id")) == TYPE_STRING and p.get("position") is Vector3 and p.get("normal") is Vector3:
@@ -627,9 +654,9 @@ func _points_of(node_name: String) -> Dictionary:
 # with points added here.
 func _named_points() -> Array:
 	var names := _points.keys()
-	if ctx["modules"].module("shapes") != null:
-		for thing in _things():
-			if thing.get_meta("made", false) and not String(thing.name) in names:
+	if is_instance_valid(_shapes):
+		for thing: Node in _things():
+			if thing.get_meta("made", false) and not _points.has(String(thing.name)):
 				names.append(String(thing.name))
 	return names
 
@@ -799,27 +826,43 @@ func _vec_out(v: Vector3) -> Array:
 
 # --- Marks --------------------------------------------------------------------------
 
-# Runs each frame while the marks are shown; the lines are made again only
-# when one of them moves.
+# Runs each frame while the marks are shown. Each thing's attach points are
+# worked out once (in its own space) and kept until its size or its added
+# points change; the lines are made again only when a thing, a joint or
+# the first pick moved.
 func _process(_delta: float) -> void:
 	var mesh := _marks.mesh as ImmediateMesh
 	_marks.visible = _prefs["show"] == "always" or (_prefs["show"] == "tool" and _chosen)
 	if not _marks.visible:
 		mesh.clear_surfaces()
-		_drawn_marks = []
+		_marks_seen = []
 		return
-	var lines := []  # [from, to, colour]
-	for node_name in _named_points():
-		var node := _find(node_name)
-		if node == null:
-			continue
-		var points := _points_of(node_name)
-		for id in points:
-			var p := _point_world(node, points[id])
-			_cross(lines, p["position"], 0.02, Color.YELLOW)
-			lines.append([p["position"], p["position"] + p["normal"] * 0.06, Color.YELLOW])
+	var marked := _marked_things()
+	var seen := [_points.hash(), _first.hash()]
+	for node: Node3D in marked:
+		seen.append(node.global_transform)
+		if node is VisualInstance3D:
+			seen.append((node as VisualInstance3D).get_aabb())
+	var frames := []
 	for joint in _joints:
 		var frame = _world_frame(joint)
+		frames.append(frame)
+		seen.append(frame)
+	if seen == _marks_seen:
+		return  # nothing moved: the lines already there stay
+	_marks_seen = seen
+	var lines := []  # [from, to, colour]
+	for node: Node3D in marked:
+		var xf := node.global_transform
+		var normals := xf.basis.inverse().transposed()
+		var box: AABB = (node as VisualInstance3D).get_aabb() if node is VisualInstance3D else AABB()
+		for point in _local_points(String(node.name), node, box):
+			var at: Vector3 = xf * (point[0] as Vector3)
+			_cross(lines, at, 0.02, Color.YELLOW)
+			lines.append([at, at + (normals * (point[1] as Vector3)).normalized() * 0.06, Color.YELLOW])
+	for i in _joints.size():
+		var joint: Dictionary = _joints[i]
+		var frame = frames[i]
 		if frame == null:
 			continue
 		var at: Vector3 = frame.origin
@@ -836,9 +879,6 @@ func _process(_delta: float) -> void:
 	if not _first.is_empty():
 		_cross(lines, _first["position"], 0.04, Color.GREEN)
 		lines.append([_first["position"], _first["position"] + _tool_axis(_first["normal"]) * 0.12, Color.GREEN])
-	if lines == _drawn_marks:
-		return  # nothing moved: the lines already there stay
-	_drawn_marks = lines
 	mesh.clear_surfaces()
 	if lines.is_empty():
 		return
@@ -848,6 +888,44 @@ func _process(_delta: float) -> void:
 		mesh.surface_add_vertex(line[0])
 		mesh.surface_add_vertex(line[1])
 	mesh.surface_end()
+
+
+# The things _named_points() names, as nodes (those in the world now).
+func _marked_things() -> Array:
+	var found := []
+	var named := {}
+	if is_instance_valid(_shapes):
+		for thing: Node3D in _things():
+			if thing.get_meta("made", false):
+				found.append(thing)
+				named[String(thing.name)] = true
+	for node_name in _points:
+		if not named.has(node_name):
+			var node := _find(node_name)
+			if node:
+				found.append(node)
+	return found
+
+
+# A thing's attach points for the marks, [[position, normal], ...] in its own
+# space: kept while it's the same node, the same size and has the same added
+# points (a shape made again with another recipe drops them: _shape_changed).
+func _local_points(node_name: String, node: Node3D, box: AABB) -> Array:
+	var own: Dictionary = _points.get(node_name, {})
+	var kept = _marks_points.get(node_name)
+	if kept != null and kept["id"] == node.get_instance_id() and kept["box"] == box and kept["own"] == own:
+		return kept["points"]
+	var points := []
+	var all := _points_of(node_name)
+	for id in all:
+		points.append([all[id]["position"], all[id]["normal"]])
+	_marks_points[node_name] = {"id": node.get_instance_id(), "box": box, "own": own.duplicate(true), "points": points}
+	return points
+
+
+func _shape_changed(node_name: String, _what = null) -> void:
+	_marks_points.erase(node_name)
+	_marks_seen = []
 
 
 func _cross(lines: Array, at: Vector3, size: float, colour: Color) -> void:
@@ -1020,6 +1098,7 @@ func _change(id: String, changes: Dictionary) -> void:
 	for key in ["lower", "upper", "motor"]:
 		if changes.has(key):
 			joint[key] = changes[key]
+	_live[joint["id"]].erase("frame")  # looked at afresh next frame (new limits)
 	if changes.has("value"):
 		joint["value"] = _clamp(joint, changes["value"])
 		var frame = _world_frame(joint)

@@ -214,10 +214,11 @@ func attach_points(node_name: String) -> Array:
 		{"id": "front", "position": Vector3(c.x, c.y, e.z), "normal": Vector3.BACK},
 		{"id": "back", "position": Vector3(c.x, c.y, p.z), "normal": Vector3.FORWARD},
 	]
-	var made: Dictionary = _expanded(_made.get(node_name, {}))
-	match made.get("kind", ""):
+	var made: Dictionary = _made.get(node_name, {})
+	var kind = _preset(str(made["preset"])).get("kind", "") if made.has("preset") else made.get("kind", "")
+	match kind:
 		"sweep":
-			var path: Array = made["path"]
+			var path: Array = _expanded(made)["path"]  # worked out only for a sweep: a preset's outline isn't needed
 			var first := _v3(path[0])
 			var last := _v3(path[-1])
 			out.append({"id": "start", "position": first, "normal": (first - _v3(path[1])).normalized()})
