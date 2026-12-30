@@ -4,6 +4,8 @@ extends SlopitectModule
 # each hand-menu button runs, every module's Settings part shows, and no
 # menu_info / hand_info / settings_info is refused. Loads nothing itself, so
 # run it with as many modules as you like (tests/README.md has the full list).
+# Run (all modules):
+# tests/run.sh lib controls vrui audio save projects tools inspect shapes physics grab multi doors textures joints prefabs paths landscape jelly hands avatar holster tts vtt chat terminal keyboard textEdit settings pause worlds library net=net_stub assets extractor holdout stackwild soular beatsaber beatsaber_path perf edit memory aimsg agent_settings agent_tuning greet jump fall_respawn player_column tool_front sweet_potato zz_ui_hookups
 var _fails := 0
 var _passes := 0
 var _errors := []

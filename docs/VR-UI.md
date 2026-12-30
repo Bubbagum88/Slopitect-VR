@@ -82,6 +82,41 @@ has a tile for that panel.
 Settings window breaking past 150 elements with everything loaded; settings.gd
 now fills only the section shown).
 
+## Search, Recent, Open now, dragging tiles, and a window's look
+
+Added 2026-12-30 (isaac: "yes to threads", building the features offered
+after the hook-ups work). Tested headless on a PC (zz_ui_features); not yet
+seen on the headset.
+
+- **Search on Home.** Home's first element is an input box, `search`, drawn
+  above the tiles. Pointing at it with the trigger picks it to type into and
+  opens the keyboard (its Home tile) if it isn't open. While it has text,
+  the tiles of every section whose label has that text in are shown instead
+  of the section's. Closing Home empties it. A Home saved before this gets
+  the box when it loads. Opening Home never picks the box by itself, so the
+  keyboard still types where it did before.
+- **Recent.** Every tile opened (by its tile, a hand button, a Recent tile or
+  `ui_open`) goes first in Home's `recent` field (4 at most, no repeats),
+  drawn as a Recent row above the section's tiles while nothing is searched.
+- **Dragging tiles.** Trigger down on a tile and up on another tile of the
+  same section: the first takes the second's place (the others move one),
+  kept in Home's `order` field. Up anywhere else still cancels, as before.
+  `ui_move_tile` (id, to) does the same. Tiles never moved stay after the
+  moved ones, in their usual order.
+- **A window's look.** Each title bar has a `...` button: a small "Window
+  look" window with Size (50 to 200 percent) and Opacity (20 to 100 percent,
+  the background only, so text stays readable) sliders and Reset. They are
+  the panel fields `zoom` and `opacity`, on top of the module's own `scale`,
+  so a module that sets its scale doesn't undo yours. `ui_window` (id_panel,
+  size, opacity, reset, look) sets them. The Window look window isn't saved.
+- **Open now on the hand menu.** pause.gd lists each module whose window is
+  open (from `ui_apps`, at most 6): its name brings the window to where
+  you're looking (`ui_open` with `here`), and `x` closes it (`ui_close`).
+  It's rebuilt when a window opens or closes (vrui's `panel_shown`), never
+  per frame.
+- An input box in a row or column (no `at`) now has its text height; before,
+  its clipped text was squashed to nothing (no module had one yet).
+
 ## The pieces
 
 ```

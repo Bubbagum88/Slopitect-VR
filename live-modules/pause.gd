@@ -13,7 +13,9 @@ extends SlopitectModule
 # pressed in, "left_stick", shows and hides it): Home, Undo / Redo
 # (tools.gd's one list for every change), and a button for each module with
 # hand_info() (see _hand_items): the quick bar. Each button that opens a
-# window closes it again.
+# window closes it again. Under them, "Open now" lists each module whose
+# window is open (by its Home tile): its name brings the window to where
+# you're looking, x closes it.
 # The menus are vrui panels ("pause_load", "pause_worlds", "hand_menu"),
 # kept by the window module like every panel; this fills them again each
 # time they open. A part whose module isn't loaded says so.
@@ -33,6 +35,9 @@ const MENUS := [LOAD_PANEL, WORLDS_PANEL]
 const PAGES := {"main": HOME, "load": LOAD_PANEL, "worlds": WORLDS_PANEL}
 const OLD_PANELS := ["pause", "pause_settings"]  # Home took the pause menu over, settings.gd its Settings page
 const HAND_BUTTON := [0.16, 0.07]
+const OPEN_ROW := 0.06  # the height of a row in the hand menu's "Open now" list
+const CLOSE_WIDTH := 0.07
+const MAX_OPEN := 6
 const WIDTH := 0.7
 const BUTTON := [0.7, 0.06]
 const MAX_WORLDS := 6
@@ -81,8 +86,8 @@ func _panel_changed(id_panel: String) -> void:
 
 
 func _panel_shown(id_panel: String, on: bool) -> void:
-	if id_panel == WRIST_PANEL and on:
-		_check_hand()  # hidden again: one hand menu
+	if (id_panel == WRIST_PANEL and on) or id_panel != HAND_PANEL:
+		_check_hand()  # the wrist panel hidden again (one hand menu), or the Open now list changed
 
 
 # Many events in one frame (every module loading at the start) build it once.
@@ -103,7 +108,7 @@ func _check_hand_now() -> void:
 	if ui == null:
 		return
 	var tiles: Array = _run({"cmd": "ui_apps"}).get("apps", []).map(func(t): return t["id"])
-	var signature := JSON.stringify([ui.get_instance_id(), _has("tools"), _hand_items(), tiles, _wrist_buttons(), _hand_statuses().map(func(st): return st["id"])])
+	var signature := JSON.stringify([ui.get_instance_id(), _has("tools"), _hand_items(), tiles, _wrist_buttons(), _hand_statuses().map(func(st): return st["id"]), _open_tiles()])
 	if signature != _hand_signature or not _run({"cmd": "ui_get", "id_panel": HAND_PANEL}).get("ok", false):
 		_hand_signature = signature
 		_build_hand()
@@ -347,6 +352,16 @@ func _build_hand() -> void:
 	for button in _wrist_buttons():
 		buttons.append(_button("w_" + str(button["id"]).left(30), str(button.get("label", button["id"])), button["action"], "button", HAND_BUTTON))
 	var elements := [{"type": "grid", "id": "buttons", "columns": HAND_COLUMNS, "children": buttons}]
+	var open := _open_tiles()
+	if not open.is_empty():
+		var width: float = HAND_BUTTON[0] * HAND_COLUMNS + 0.01 * (HAND_COLUMNS - 1)
+		elements.append(_text("open_title", "Open now", "muted", 24, width))
+		for tile in open:
+			var id := str(tile["id"]).left(30)
+			elements.append({"type": "row", "id": "open_" + id, "children": [
+				_button("o_" + id, str(tile["label"]), {"cmd": "ui_open", "id": tile["id"], "here": true}, "accent", [width - CLOSE_WIDTH - 0.01, OPEN_ROW]),
+				_button("x_" + id, "x", {"cmd": "ui_close", "id": tile["id"]}, "button", [CLOSE_WIDTH, OPEN_ROW]),
+			]})
 	for status in _hand_statuses():
 		elements.append(_text("st_" + str(status["id"]).left(30), str(status["text"]), str(status.get("color", "muted")), 24))
 	var reply: Dictionary
@@ -360,6 +375,15 @@ func _build_hand() -> void:
 		return
 	if _shown(WRIST_PANEL):
 		_run({"cmd": "ui_show", "id_panel": WRIST_PANEL, "visible": false})
+
+
+# The modules whose window is open now, by their Home tiles: [{id, label}].
+func _open_tiles() -> Array:
+	var out := []
+	for tile in _run({"cmd": "ui_apps"}).get("apps", []):
+		if tile.get("open", false) and out.size() < MAX_OPEN:
+			out.append({"id": tile["id"], "label": tile["label"]})
+	return out
 
 
 # Buttons you added to the old wrist panel, to go on the hand menu (its

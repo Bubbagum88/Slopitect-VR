@@ -364,6 +364,9 @@ func _go() -> void:
 	_h._add_drop("hammer", Vector3(at.x, 0, at.z))
 	await _frames(2)
 	_check("Hammer & Nails boards every window", _h.planks.values().all(func(n): return n == 5))
+	# The kills above can each roll a drop of their own (DROP_CHANCE): clear
+	# those, so only the drop placed here is counted.
+	_h._clear_drops()
 	_h._add_drop("ammo", Vector3(at.x + 3.0, 0, at.z))
 	await _shot("drop", Vector3(at.x, 1.6, at.z + 1.5), Vector3(at.x + 3.0, 0.9, at.z))
 	_check("a drop away from you waits", _h._drops.size() == 1)

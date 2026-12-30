@@ -83,6 +83,12 @@ const GROUP_OTHER := "Other"
 const SIDEBAR_WIDTH := 0.15  # a sidebar's tabs (pages down the left side)
 const HOME_COLUMNS := 4
 const HOME_CELL := Vector2(0.15, 0.085)
+const SEARCH := "search"  # a launcher's search box: an input element drawn above its tiles
+const RECENT_MAX := 4  # tiles in Home's Recent row
+const MAX_ORDER := 200  # tile ids a launcher keeps the order of (tiles dragged onto each other)
+const LOOK := "window_look"  # the Size and Opacity window for one window (made when asked, never saved)
+const ZOOM_RANGE := [50, 200]  # a window's own size, percent (its "zoom", on top of its module's "scale")
+const OPACITY_RANGE := [20, 100]  # how solid its background is, percent
 # Feel: how far and how fast things move, in pixels of a panel's picture and seconds.
 const LIFT_SECONDS := 0.08  # a button lifting to the pointer, or settling back
 const PUSH_SECONDS := 0.05  # pushing in and coming back out
@@ -263,6 +269,7 @@ var _pop_leaving := false
 var _launching := ""  # the tile last launched (see open_app, _launch_now)
 var _launch_frame := -10
 var _learned := {}  # tile id -> [the windows its command opened]
+var _look_target := ""  # the window the Size and Opacity window is for
 
 
 func setup() -> String:
@@ -292,9 +299,11 @@ func setup() -> String:
 	register("ui_theme_status", _theme_status, "the theme every panel draws with: colours by name and text sizes")
 	register("ui_config", _config, "from the PC only: theme {name: #rrggbb or a text size}, or reset true")
 	register("ui_apps", _apps_command, "every module's tile on Home: id, label, section, its window and whether it's open")
-	register("ui_open", _open_command, "open a module's window (or run its tile's command) by its Home tile: id (ui_apps lists them)")
+	register("ui_open", _open_command, "open a module's window (or run its tile's command) by its Home tile: id (ui_apps lists them), optional here true (an open window comes to where you're looking)")
 	register("ui_close", _close_command, "close a module's window by its Home tile: id")
 	register("ui_toggle", _toggle_command, "open a module's window, or close it if it's open, by its Home tile: id")
+	register("ui_window", _window_command, "a window's own size and how see-through its background is (comfort, so it changes in the headset): id_panel, size (%d to %d percent), opacity (%d to %d percent), reset true (both back to 100), or look true (opens its Size and Opacity window)" % [ZOOM_RANGE[0], ZOOM_RANGE[1], OPACITY_RANGE[0], OPACITY_RANGE[1]])
+	register("ui_move_tile", _move_tile_command, "move a tile on Home to another tile's place in its section, as dragging one onto the other does: id, to (the other tile's id), optional id_panel (default home)")
 	register("ui_text_size", _text_size_command, "make every window's text smaller or bigger (a comfort setting, so it can change in the headset): size (%s)" % ", ".join(TEXT_SIZES.keys()))
 
 	_ray = RayCast3D.new()
@@ -676,6 +685,8 @@ func _on_point_pressed() -> void:
 				_pulse(0.2, 0.02)
 				_sound("down")
 				_set_focus(id_panel + "/" + element["id"])
+				if element["id"] == SEARCH and panels[index]["apps"] and not app_open("keyboard") and _apps.any(func(a): return a["id"] == "keyboard"):
+					open_app("keyboard")  # something to type the search with, if there's a keyboard
 				return
 			"slider":
 				_pulse(0.2, 0.02)
@@ -721,6 +732,9 @@ func _release_press() -> void:
 	if control:
 		_push(control, false)
 	if _hovered == null or _identity(_hovered) != identity:
+		# Let go on another tile of the same launcher: it takes that one's place.
+		if identity["kind"] == "app" and _hovered != null and _hovered.get_meta("kind", "") == "app" and _hovered.get_meta("panel") == identity["panel"]:
+			_move_tile(identity["panel"], identity["value"], _hovered.get_meta("value"))
 		return  # slid off: cancelled
 	_activate(_hovered)
 
@@ -745,9 +759,13 @@ func _activate(control: Control) -> void:
 			_sound("click")
 			_set_page(panels[index], control.get_meta("value"))
 			return
-		"app":
+		"app", "recent":
 			_sound("click")
 			_open_app(id_panel, control.get_meta("value"))
+			return
+		"look":
+			_sound("click")
+			_open_look(id_panel)
 			return
 		"back":
 			_back(id_panel)
@@ -780,6 +798,8 @@ func _set_visible(panel: Dictionary, on: bool) -> void:
 			_build(panel["id_panel"])  # no back arrow the next time it opens
 	var was: bool = panel["visible"]
 	panel["visible"] = on
+	if not on and was and panel["apps"]:
+		_clear_search(panel)
 	_set_pointable(_holders[panel["id_panel"]], on)
 	if on:
 		_holders[panel["id_panel"]].visible = true
@@ -934,6 +954,7 @@ func _pressed(id_panel: String, element: Dictionary, fill: Dictionary, reply: Di
 		if element.has("clear_input"):
 			_inputs[id_panel + "/" + element["clear_input"]] = ""
 			_show_input(id_panel, element["clear_input"])
+			_input_changed(id_panel + "/" + element["clear_input"])
 		if element["type"] == "toggle":
 			element["on"] = fill["{on}"]
 			_save()
@@ -1178,7 +1199,7 @@ func _shown_now(id_panel: String) -> bool:
 
 
 # act: open, close or toggle. Returns the command's reply, or {"ok": true}.
-func open_app(id_app: String, act := "open") -> Dictionary:
+func open_app(id_app: String, act := "open", here := false) -> Dictionary:
 	var found := _apps.filter(func(a): return a["id"] == id_app)
 	if found.is_empty():
 		return {"ok": false, "error": "no tile \"%s\" on Home (ui_apps lists them)" % id_app}
@@ -1192,8 +1213,14 @@ func open_app(id_app: String, act := "open") -> Dictionary:
 				_set_visible(panels[_index_of(window)], false)
 		return {"ok": true, "window": app_window(id_app)}
 	if is_open:
-		_focus_window(app_window(id_app))
-		return {"ok": true, "window": app_window(id_app)}
+		var window := app_window(id_app)
+		var shown: Dictionary = panels[_index_of(window)]
+		if here and shown["place"] in ["front", "follow"]:
+			_set_visible(shown, true)  # comes to where you're looking
+		else:
+			_focus_window(window)
+		_used(id_app)
+		return {"ok": true, "window": window}
 	_launching = id_app
 	_launch_frame = Engine.get_process_frames()
 	if app["action"].is_empty():
@@ -1201,9 +1228,11 @@ func open_app(id_app: String, act := "open") -> Dictionary:
 		if index == -1:
 			return {"ok": false, "error": "%s: its window isn't there yet" % app["label"]}
 		_set_visible(panels[index], true)
+		_used(id_app)
 		return {"ok": true, "window": app_window(id_app)}
 	var reply: Dictionary = _server.run(_fill_action(app["action"].duplicate(true), HOME))
 	if reply.get("ok", false):
+		_used(id_app)
 		reply = reply.duplicate()
 		reply["window"] = app_window(id_app)
 	return reply
@@ -1223,7 +1252,7 @@ func _apps_command(_request: Dictionary) -> Dictionary:
 
 
 func _open_command(request: Dictionary) -> Dictionary:
-	return open_app(str(request.get("id", "")), "open")
+	return open_app(str(request.get("id", "")), "open", request.get("here", false) == true)
 
 
 func _close_command(request: Dictionary) -> Dictionary:
@@ -1267,6 +1296,7 @@ func _type_command(request: Dictionary) -> Dictionary:
 	var typed: String = _inputs.get(_focus, "") + text
 	_inputs[_focus] = typed.left(_max_length(_focus))
 	_show_focus()
+	_input_changed(_focus)
 	return {"ok": true}
 
 
@@ -1283,6 +1313,7 @@ func _key_command(request: Dictionary) -> Dictionary:
 		_:
 			return {"ok": false, "error": "\"key\" must be shift, backspace or clear"}
 	_show_focus()
+	_input_changed(_focus)
 	return {"ok": true}
 
 
@@ -1348,7 +1379,7 @@ func _focus_first_input(only_panel := "") -> void:
 		if (only_panel.is_empty() and not panel["visible"]) or (not only_panel.is_empty() and panel["id_panel"] != only_panel):
 			continue
 		for element in _flat(panel["elements"]):
-			if element["type"] == "input":
+			if element["type"] == "input" and not (panel["apps"] and element["id"] == SEARCH):  # searching is picked, not given
 				_set_focus(panel["id_panel"] + "/" + element["id"])
 				return
 
@@ -1706,7 +1737,7 @@ func _check_panel(data: Dictionary, is_new: bool, check_actions: bool) -> Dictio
 		return {"error": "a panel \"%s\" already exists" % id}
 	var panel := {"id_panel": id}
 	for key in data:
-		if not key in ["id_panel", "title", "place", "distance", "height", "position", "rotation", "size", "color", "visible", "toggle", "layout", "columns", "cell", "elements", "chrome", "pages", "page", "apps", "menu", "hand", "scale", "home", "keep_place", "focusable", "sidebar", "group"]:
+		if not key in ["id_panel", "title", "place", "distance", "height", "position", "rotation", "size", "color", "visible", "toggle", "layout", "columns", "cell", "elements", "chrome", "pages", "page", "apps", "menu", "hand", "scale", "home", "keep_place", "focusable", "sidebar", "group", "zoom", "opacity", "order", "recent"]:
 			return {"error": "panel %s: unknown field \"%s\"" % [id, key]}
 	panel["title"] = data.get("title", id)
 	if typeof(panel["title"]) != TYPE_STRING or panel["title"].length() > 60:
@@ -1727,6 +1758,20 @@ func _check_panel(data: Dictionary, is_new: bool, check_actions: bool) -> Dictio
 	if typeof(panel["scale"]) not in [TYPE_INT, TYPE_FLOAT] or panel["scale"] < 0.1 or panel["scale"] > 3.0:
 		return {"error": "panel %s: \"scale\" must be 0.1 to 3" % id}
 	panel["scale"] = float(panel["scale"])
+	# Its own size and see-through background, from its title bar's "..."
+	# (ui_window): the module's "scale" stays the module's.
+	for key in [["zoom", ZOOM_RANGE], ["opacity", OPACITY_RANGE]]:
+		var percent = data.get(key[0], 100)
+		if typeof(percent) not in [TYPE_INT, TYPE_FLOAT] or percent < key[1][0] or percent > key[1][1]:
+			return {"error": "panel %s: \"%s\" must be %d to %d (percent)" % [id, key[0], key[1][0], key[1][1]]}
+		panel[key[0]] = int(roundf(percent))
+	# A launcher's tiles in the order you dragged them, and the ones you used last.
+	for key in [["order", MAX_ORDER], ["recent", RECENT_MAX]]:
+		if data.has(key[0]):
+			var ids = data[key[0]]
+			if typeof(ids) != TYPE_ARRAY or ids.size() > key[1] or not ids.all(_good_id):
+				return {"error": "panel %s: \"%s\" must be a list of up to %d tile ids" % [id, key[0], key[1]]}
+			panel[key[0]] = ids.duplicate()
 	# Where a panel you carried opens again (unless pinned).
 	panel["home"] = data.get("home", {})
 	if typeof(panel["home"]) != TYPE_DICTIONARY or not (panel["home"].is_empty() or panel["home"].size() == 3
@@ -2156,7 +2201,7 @@ func _build(id_panel: String) -> void:
 	var frame := PanelContainer.new()
 	frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var back := _to_color(panel["color"]) if panel.has("color") else _theme_color("panel")
-	var frame_style := _box(Color(back, PANEL_ALPHA), PANEL_RADIUS, _theme_color("border"), BORDER, PADDING)
+	var frame_style := _box(Color(back, PANEL_ALPHA * panel["opacity"] / 100.0), PANEL_RADIUS, _theme_color("border"), BORDER, PADDING)
 	frame.add_theme_stylebox_override("panel", frame_style)
 	viewport.add_child(frame)
 	var stack := VBoxContainer.new()
@@ -2217,7 +2262,7 @@ func _build(id_panel: String) -> void:
 		var inner := px.x - 2 * _px(PADDING) - aside
 		var content_x := _px(PADDING) + aside + (inner - content.custom_minimum_size.x) / 2.0
 		origin = Vector2(content_x, _px(PADDING) + above) + view["origin"]
-	var scale: float = panel["scale"]
+	var scale := _scale_of(panel)
 	var size_m := px / PX_PER_M * scale
 	var offset := Vector3((px.x / 2.0 - origin.x) / PX_PER_M * scale, (origin.y - px.y / 2.0) / PX_PER_M * scale, 0)
 	view["quad"] = size_m
@@ -2301,6 +2346,9 @@ func _title_bar(panel: Dictionary, view: Dictionary) -> Control:
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	row.add_child(title)
+	# "...": its Size and Opacity window.
+	if id_panel != LOOK:
+		row.add_child(_small_button(view, id_panel, "look", "...", Vector2(side.x * 1.2, side.y), _theme_color("button")))
 	# Pin: lit when the window stays where you put it.
 	var pin := _small_button(view, id_panel, "pin", "Pin", Vector2(side.x * 1.6, side.y), _theme_color("accent") if panel["keep_place"] else _theme_color("button"))
 	row.add_child(pin)
@@ -2347,35 +2395,241 @@ func _tabs(panel: Dictionary, view: Dictionary) -> Control:
 # The launcher's tiles, in rows above the panel's own elements. They share
 # the panel's width (its "size") between them; a panel without one gets
 # tiles APP_CELL wide. With a sidebar (Home) only the section shown has its
-# tiles, bigger and four to a row.
+# tiles, bigger and four to a row, under its search box and a Recent row;
+# while something is typed in the search box, the tiles of every section
+# whose name has it in are shown instead. Tiles keep the order you dragged
+# them into ("order").
 func _app_tiles(panel: Dictionary, view: Dictionary) -> Control:
-	var shown := _apps
+	var id_panel: String = panel["id_panel"]
 	var sidebar: bool = panel["sidebar"] and not panel["pages"].is_empty()
-	if sidebar:
-		shown = _apps.filter(func(app): return app["group"] == panel["page"])
+	var box := VBoxContainer.new()
+	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	box.add_theme_constant_override("separation", _px(GAP))
+	var search := _find_in(panel["elements"], SEARCH)
+	var query := ""
+	if _is_search(panel, search):
+		box.add_child(_control_for(id_panel, search, view, Vector2.ZERO))
+		query = String(_inputs.get(id_panel + "/" + SEARCH, "")).strip_edges().to_lower()
+	var shown := _tiles_shown(panel)
+	if not query.is_empty():
+		if shown.is_empty():
+			var none := _label("Nothing called \"%s\"" % query, theme_values["font_body"], _theme_color("muted"), false, "left")
+			box.add_child(none)
+			return box
+	elif sidebar:
+		var ids := _apps.map(func(a): return a["id"])
+		var recent: Array = panel.get("recent", []).filter(func(i): return i in ids)
+		if not recent.is_empty():
+			box.add_child(_label("Recent", theme_values["font_small"], _theme_color("muted"), false, "left"))
+			var row := _tile_grid(HOME_COLUMNS, true)
+			for id_app in recent:
+				row.add_child(_tile(view, id_panel, _apps[ids.find(id_app)], HOME_CELL, "recent"))
+			box.add_child(row)
 	if shown.is_empty():
-		return null
-	var grid := GridContainer.new()
-	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	grid.columns = HOME_COLUMNS if sidebar else mini(shown.size(), APP_COLUMNS)
-	grid.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if sidebar else Control.SIZE_SHRINK_CENTER
+		return box if box.get_child_count() > 0 else null
+	var grid := _tile_grid(HOME_COLUMNS if sidebar else mini(shown.size(), APP_COLUMNS), sidebar)
 	var cell := HOME_CELL if sidebar else APP_CELL
 	if panel.has("size") and not sidebar:
 		cell.x = (panel["size"][0] - GAP * (grid.columns - 1)) / grid.columns
+	for app in shown:
+		grid.add_child(_tile(view, id_panel, app, cell, "app"))
+	box.add_child(grid)
+	view["apps"] = grid
+	return box
+
+
+func _tile_grid(columns: int, sidebar: bool) -> GridContainer:
+	var grid := GridContainer.new()
+	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	grid.columns = columns
+	grid.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if sidebar else Control.SIZE_SHRINK_CENTER
 	grid.add_theme_constant_override("h_separation", _px(GAP))
 	grid.add_theme_constant_override("v_separation", _px(GAP))
-	for app in shown:
-		var open := app_open(app["id"])
-		var tile := PanelContainer.new()
-		tile.name = "App_" + app["id"]
-		tile.custom_minimum_size = (cell * PX_PER_M).floor()
-		_pointable(view, tile, panel["id_panel"], "", "app", app["id"], _theme_color("accent") if open else _theme_color("button"), BUTTON_RADIUS)
-		var label := _label(app["label"], theme_values["font_body"], _theme_color("text"), false, "center")
-		_one_line(label, tile.custom_minimum_size.x - 2 * _px(BUTTON_PADDING))
-		tile.add_child(label)
-		grid.add_child(tile)
-	view["apps"] = grid
 	return grid
+
+
+# One tile: lit while its window is open. kind "app" (in its section, can
+# be dragged) or "recent" (the Recent row).
+func _tile(view: Dictionary, id_panel: String, app: Dictionary, cell: Vector2, kind: String) -> Control:
+	var tile := PanelContainer.new()
+	tile.name = ("App_" if kind == "app" else "Recent_") + app["id"]
+	tile.custom_minimum_size = (cell * PX_PER_M).floor()
+	_pointable(view, tile, id_panel, "", kind, app["id"], _theme_color("accent") if app_open(app["id"]) else _theme_color("button"), BUTTON_RADIUS)
+	var label := _label(app["label"], theme_values["font_body"], _theme_color("text"), false, "center")
+	_one_line(label, tile.custom_minimum_size.x - 2 * _px(BUTTON_PADDING))
+	tile.add_child(label)
+	return tile
+
+
+# The tiles a launcher shows now, in its order: what the search finds, or
+# the section shown (all of them without a sidebar).
+func _tiles_shown(panel: Dictionary) -> Array:
+	var query := ""
+	if _is_search(panel, _find_in(panel["elements"], SEARCH)):
+		query = String(_inputs.get(panel["id_panel"] + "/" + SEARCH, "")).strip_edges().to_lower()
+	var shown := _apps
+	if not query.is_empty():
+		shown = _apps.filter(func(app): return query in app["label"].to_lower())
+	elif panel["sidebar"] and not panel["pages"].is_empty():
+		shown = _apps.filter(func(app): return app["group"] == panel["page"])
+	var order: Array = panel.get("order", [])
+	if order.is_empty():
+		return shown
+	var keyed := []
+	for i in shown.size():
+		var at := order.find(shown[i]["id"])
+		keyed.append([at if at != -1 else MAX_ORDER + i, shown[i]])  # tiles not dragged yet go after, as they were
+	keyed.sort_custom(func(x, y): return x[0] < y[0])
+	return keyed.map(func(k): return k[1])
+
+
+func _is_search(panel: Dictionary, element: Dictionary) -> bool:
+	return panel["apps"] and element.get("id", "") == SEARCH and element.get("type", "") == "input" and not element.has("page")
+
+
+# What's typed in a launcher's search box changed: its tiles follow.
+func _input_changed(key: String) -> void:
+	var parts := key.split("/")
+	if parts.size() == 2 and parts[1] == SEARCH:
+		var index := _index_of(parts[0])
+		if index != -1 and panels[index]["apps"]:
+			_build(parts[0])
+
+
+# Closing a launcher empties its search, so it opens on its sections again.
+func _clear_search(panel: Dictionary) -> void:
+	var key: String = panel["id_panel"] + "/" + SEARCH
+	if not String(_inputs.get(key, "")).is_empty():
+		_inputs[key] = ""
+		_build(panel["id_panel"])
+	if _focus == key:
+		_focus = ""
+		focus_changed.emit()
+
+
+# A tile was opened (or its command run): first in Home's Recent row.
+func _used(id_app: String) -> void:
+	var index := _index_of(HOME)
+	if index == -1 or not panels[index]["apps"]:
+		return
+	var recent: Array = panels[index].get("recent", []).filter(func(i): return i != id_app)
+	recent.push_front(id_app)
+	recent = recent.slice(0, RECENT_MAX)
+	if recent == panels[index].get("recent", []):
+		return
+	panels[index]["recent"] = recent
+	_save()
+	if panels[index]["visible"]:
+		_build(HOME)
+
+
+# A tile dragged onto another (or ui_move_tile) takes that one's place in
+# what the launcher shows; the others move up or down one. Returns "" or
+# what's wrong.
+func _move_tile(id_panel: String, id_app: String, to: String) -> String:
+	var index := _index_of(id_panel)
+	if index == -1 or not panels[index]["apps"]:
+		return "no launcher \"%s\"" % id_panel
+	var panel: Dictionary = panels[index]
+	if not String(_inputs.get(id_panel + "/" + SEARCH, "")).strip_edges().is_empty():
+		return "clear the search first: tiles move within their section"
+	var ids: Array = _tiles_shown(panel).map(func(a): return a["id"])
+	if not id_app in ids or not to in ids:
+		return "\"%s\" and \"%s\" must both be tiles in the section shown (ui_apps lists them)" % [id_app, to]
+	if id_app == to:
+		return ""
+	var at := ids.find(to)
+	ids.erase(id_app)
+	ids.insert(at, id_app)
+	var old: Array = panel.get("order", [])
+	panel["order"] = (ids + old.filter(func(i): return not i in ids)).slice(0, MAX_ORDER)
+	_save()
+	_build(id_panel)
+	_sound("click")
+	_pulse(0.4, 0.03)
+	return ""
+
+
+func _move_tile_command(request: Dictionary) -> Dictionary:
+	var id_panel := str(request.get("id_panel", HOME))
+	var problem := _move_tile(id_panel, str(request.get("id", "")), str(request.get("to", "")))
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	return {"ok": true, "tiles": _tiles_shown(panels[_index_of(id_panel)]).map(func(a): return a["id"])}
+
+
+# --- A window's own size and opacity ---------------------------------------------------
+
+func _scale_of(panel: Dictionary) -> float:
+	return panel["scale"] * panel["zoom"] / 100.0
+
+
+# The "..." on a window's title bar: a small window with its Size and
+# Opacity sliders and Reset, in front of you.
+func _open_look(target: String) -> Dictionary:
+	var index := _index_of(target)
+	if index == -1 or target == LOOK:
+		return {"ok": false, "error": "no window \"%s\" (ui_list shows them)" % target}
+	var panel: Dictionary = panels[index]
+	var width := 0.36
+	var data := {"id_panel": LOOK, "title": "Window look", "place": "front", "distance": 0.45, "height": -0.3,
+		"chrome": true, "focusable": false, "layout": "column", "elements": [
+			{"type": "text", "id": "name", "text": panel["title"].left(40), "width": width, "font_size": 28, "color": "muted"},
+			{"type": "slider", "id": "size", "label": "Size", "min": ZOOM_RANGE[0], "max": ZOOM_RANGE[1], "step": 10, "value": panel["zoom"],
+				"size": [width, 0.06], "action": {"cmd": "ui_window", "id_panel": target, "size": "{value}"}},
+			{"type": "slider", "id": "opacity", "label": "Opacity", "min": OPACITY_RANGE[0], "max": OPACITY_RANGE[1], "step": 5, "value": panel["opacity"],
+				"size": [width, 0.06], "action": {"cmd": "ui_window", "id_panel": target, "opacity": "{value}"}},
+			{"type": "button", "id": "reset", "label": "Reset", "size": [width, 0.06], "action": {"cmd": "ui_window", "id_panel": target, "reset": true}},
+		]}
+	var checked := _check_panel(data, false, false)
+	if checked.has("error"):
+		return {"ok": false, "error": checked["error"]}
+	var at := _index_of(LOOK)
+	if at == -1:
+		if panels.size() >= MAX_PANELS:
+			return {"ok": false, "error": "there are already %d panels, the most allowed" % MAX_PANELS}
+		panels.append(checked["panel"])
+		at = panels.size() - 1
+	else:
+		checked["panel"]["visible"] = panels[at]["visible"]
+		panels[at] = checked["panel"]
+	_look_target = target
+	_build(LOOK)
+	_set_visible(panels[at], true)
+	return {"ok": true, "window": LOOK}
+
+
+func _window_command(request: Dictionary) -> Dictionary:
+	var id_panel := str(request.get("id_panel", ""))
+	var index := _index_of(id_panel)
+	if index == -1 or id_panel == LOOK:
+		return {"ok": false, "error": "no window \"%s\" (ui_list shows them)" % id_panel}
+	if request.get("look", false) == true:
+		return _open_look(id_panel)
+	var changed := {}
+	if request.get("reset", false) == true:
+		changed = {"zoom": 100, "opacity": 100}
+	for key in [["size", "zoom", ZOOM_RANGE], ["opacity", "opacity", OPACITY_RANGE]]:
+		if request.has(key[0]):
+			var percent = request[key[0]]
+			if typeof(percent) not in [TYPE_INT, TYPE_FLOAT] or percent < key[2][0] or percent > key[2][1]:
+				return {"ok": false, "error": "\"%s\" must be %d to %d (percent)" % [key[0], key[2][0], key[2][1]]}
+			changed[key[1]] = int(roundf(percent))
+	if changed.is_empty():
+		return {"ok": false, "error": "ui_window needs size, opacity, reset or look"}
+	var panel: Dictionary = panels[index]
+	for key in changed:
+		panel[key] = changed[key]
+	_save()
+	_build(id_panel)
+	# Its Size and Opacity window shows the new values.
+	var look := _index_of(LOOK)
+	if look != -1 and _look_target == id_panel:
+		_find_in(panels[look]["elements"], "size")["value"] = panel["zoom"]
+		_find_in(panels[look]["elements"], "opacity")["value"] = panel["opacity"]
+		if request.get("reset", false) == true:
+			_build(LOOK)
+	return {"ok": true, "size": panel["zoom"], "opacity": panel["opacity"]}
 
 
 # The panel's elements: placed by their "at" (layout free or grid, as panels
@@ -2383,7 +2637,7 @@ func _app_tiles(panel: Dictionary, view: Dictionary) -> Control:
 # rows, columns and grids of elements can sit inside each other.
 func _content(panel: Dictionary, view: Dictionary) -> Control:
 	var id_panel: String = panel["id_panel"]
-	var shown: Array = panel["elements"].filter(func(e): return not e.has("page") or e["page"] == panel["page"])
+	var shown: Array = panel["elements"].filter(func(e): return (not e.has("page") or e["page"] == panel["page"]) and not _is_search(panel, e))
 	if panel["layout"] in ["column", "row"]:
 		var flow: BoxContainer = VBoxContainer.new() if panel["layout"] == "column" else HBoxContainer.new()
 		flow.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -2546,6 +2800,9 @@ func _control_for(id_panel: String, element: Dictionary, view: Dictionary, size:
 			control.add_child(text)
 			if size == Vector2.ZERO:
 				size = Vector2(element["width"], element["font_size"] * TEXT_PIXEL * 1.6) * PX_PER_M
+				# In a row or column (no "at" to size it) a clipped label asks for
+				# no height of its own, and would be squashed to nothing.
+				text.custom_minimum_size.y = ceilf(_font_px(element["font_size"]) * 1.5)
 		"box":
 			control = Panel.new()
 			control.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -3484,7 +3741,7 @@ func _start_pop(control: Control) -> void:
 	if screen == null:
 		return
 	var view: Dictionary = _views[id_panel]
-	var scale: float = panels[_index_of(id_panel)]["scale"]
+	var scale := _scale_of(panels[_index_of(id_panel)])
 	var rect := control.get_global_rect()
 	var px: Vector2 = view["px"]
 	var centre := rect.get_center()
@@ -3574,11 +3831,16 @@ func _defaults() -> Array:
 # Agent, Me, Other: whichever have tiles) and the tiles of the one you're
 # on; Create also has the plain shapes to add. The left home button opens
 # it (pause.gd opens it on World, where saving and loading are).
+func _search_box() -> Dictionary:
+	return {"type": "input", "id": SEARCH, "prompt": "Search: ", "width": HOME_COLUMNS * HOME_CELL.x + (HOME_COLUMNS - 1) * GAP, "font_size": 30, "max_length": 24}
+
+
 func _home_panel(shapes: Array) -> Dictionary:
 	return {
 		"id_panel": HOME, "title": "Home", "place": "front", "distance": 0.6, "height": -0.2,
 		"toggle": "left_menu", "chrome": true, "apps": true, "sidebar": true, "pages": GROUPS.duplicate(), "page": GROUPS[0],
 		"layout": "column", "elements": [
+			_search_box(),
 			{"type": "text", "id": "shapes_title", "page": "Create", "text": "Add a shape", "width": HOME_COLUMNS * HOME_CELL.x, "font_size": 26, "color": "muted"},
 			{"type": "row", "id": "shapes", "page": "Create", "children": shapes},
 		],
@@ -3680,6 +3942,13 @@ func _bring_in_home(checked_defaults: Array) -> void:
 		for panel in checked_defaults:
 			if panel["id_panel"] == HOME:
 				panels.append(panel)
+	# Home saved before it had a search box gets one.
+	var home := _index_of(HOME)
+	if home != -1 and panels[home]["apps"] and _find_in(panels[home]["elements"], SEARCH).is_empty() and _flat(panels[home]["elements"]).size() < MAX_ELEMENTS:
+		var checked := _check_element(_search_box(), panels[home], false)
+		if checked.has("element"):
+			panels[home]["elements"].push_front(checked["element"])
+			_save()
 	var bar := _index_of(OLD_BAR)
 	if bar != -1 and panels[bar]["apps"]:
 		panels[bar]["apps"] = false
@@ -3707,6 +3976,8 @@ func _save_now() -> void:
 	var seen := {}
 	for panel in panels:
 		var id_panel := String(panel["id_panel"])
+		if id_panel == LOOK:
+			continue  # made again each time it's asked for
 		var h: int = panel.hash()
 		var cached: Array = _save_cache.get(id_panel, [])
 		if cached.is_empty() or cached[0] != h:
