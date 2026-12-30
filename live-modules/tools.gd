@@ -165,7 +165,7 @@ func thing_snapshot(node_name: String) -> Dictionary:
 			var state = child.call("thing_state", node_name)
 			if typeof(state) == TYPE_DICTIONARY and not state.is_empty():
 				snapshot["modules"][String(child.name)] = state
-	var shapes: SlopitectModule = ctx["modules"].module("shapes")
+	var shapes: SlopitectModule = _module("shapes")
 	if shapes and shapes.has_method("made_entry"):
 		var made: Dictionary = shapes.call("made_entry", node_name)
 		if not made.is_empty():
@@ -190,7 +190,7 @@ func thing_removed(node_name: String, snapshot: Dictionary, respawn: Dictionary,
 
 func _bring_back(node_name: String, snapshot: Dictionary, respawn: Dictionary) -> void:
 	if snapshot.has("made"):
-		var shapes: SlopitectModule = ctx["modules"].module("shapes")
+		var shapes: SlopitectModule = _module("shapes")
 		if shapes == null:
 			push_error("Slopitect tools: %s can't come back: the shapes module isn't loaded" % node_name)
 			return
@@ -205,6 +205,8 @@ func _bring_back(node_name: String, snapshot: Dictionary, respawn: Dictionary) -
 
 # A shape with a cut is made in the background, so its things wait for it.
 func _restore_when_back(node_name: String, states: Dictionary) -> void:
+	if _lib == null:
+		return  # finding the thing again needs lib
 	var waited := 0.0
 	while _thing(node_name) == null and waited < 5.0:
 		await get_tree().process_frame
@@ -213,7 +215,7 @@ func _restore_when_back(node_name: String, states: Dictionary) -> void:
 		push_error("Slopitect tools: %s didn't come back, so its joints, textures and the rest weren't put back" % node_name)
 		return
 	for module_name in states:
-		var module: SlopitectModule = ctx["modules"].module(module_name)
+		var module: SlopitectModule = _module(module_name)
 		if module and module.has_method("thing_restore"):
 			module.call("thing_restore", node_name, states[module_name])
 
@@ -223,14 +225,15 @@ func _take_again(node_name: String, remove: Dictionary) -> void:
 	thing_forget(node_name)
 
 
+# A shape or placed model by name (lib's world_node); without lib, a deleted
+# thing comes back without its joints, textures and the rest.
 func _thing(node_name: String) -> Node3D:
-	if node_name.is_empty() or node_name.validate_node_name() != node_name:
-		return null
-	var world: Node3D = ctx["world"]
-	var node := world.get_node_or_null(NodePath(node_name)) as Node3D
-	if node == null and world.has_node("PolyHaven"):
-		node = world.get_node("PolyHaven").get_node_or_null(NodePath(node_name)) as Node3D
-	return node
+	return _lib.world_node(node_name) if _lib else null
+
+
+# A module by name: lib's cached lookup, or the loader's without lib.
+func _module(module_name: String) -> SlopitectModule:
+	return _lib.module(module_name) if _lib else ctx["modules"].module(module_name)
 
 
 func _add(entry: Dictionary) -> void:
@@ -271,7 +274,7 @@ func _step(from: Array, to: Array, key: String, done: String) -> Dictionary:
 # --- Tools ---------------------------------------------------------------------------
 
 func _scan() -> void:
-	var save: SlopitectModule = ctx["modules"].module("save")
+	var save: SlopitectModule = _module("save")
 	var folder: String = save.call("folder") if save and save.has_method("folder") else ""
 	if folder != _world_folder:
 		if not _world_folder.is_empty() and not folder.is_empty() and not (_undo.is_empty() and _redo.is_empty()):
@@ -491,7 +494,6 @@ func _put(id_panel: String, title: String, elements: Array, extra: Dictionary) -
 		push_error("Slopitect tools: %s could not be built: %s" % [id_panel, reply.get("error")])
 
 
-# The window module, by either name (it may be renamed vrui).
+# The window module.
 func _ui() -> SlopitectModule:
-	var ui: SlopitectModule = ctx["modules"].module("vrui")
-	return ui if ui != null else ctx["modules"].module("ui")
+	return _module("vrui")

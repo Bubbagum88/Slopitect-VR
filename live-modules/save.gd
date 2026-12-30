@@ -94,15 +94,11 @@ func _open(folder: String) -> String:
 func _notification(what: int) -> void:
 	# The headset can close the app at any time after this.
 	if what == NOTIFICATION_APPLICATION_PAUSED or what == NOTIFICATION_WM_CLOSE_REQUEST:
-		_ground = ""
-		_autosave()
-		_finish_writing()
+		_save_on_disk()
 
 
 func _exit_tree() -> void:
-	_ground = ""
-	_autosave()
-	_finish_writing()
+	_save_on_disk()
 	var landscape := instance_from_id(_ground_from) if _ground_from != 0 else null
 	if is_instance_valid(landscape) and landscape.is_connected("changed", _ground_changed):
 		landscape.disconnect("changed", _ground_changed)
@@ -347,6 +343,13 @@ func _write_in_background(path: String, state: Dictionary) -> void:
 func _write_failed(problem: String) -> void:
 	_last_saved = -1  # try again at the next look
 	push_error("Slopitect save: " + problem)
+
+
+# Saves now, ground and all, and waits until it's on disk (closing, unloading).
+func _save_on_disk() -> void:
+	_ground = ""
+	_autosave()
+	_finish_writing()
 
 
 # Waits for a background write still going, so two writes never overlap.

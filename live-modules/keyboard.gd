@@ -220,8 +220,9 @@ func _send() -> Dictionary:
 	return reply
 
 
+# Asked several times a key press: lib's cached lookup when it's there.
 func _edit() -> SlopitectModule:
-	var edit: SlopitectModule = ctx["modules"].module("textEdit")
+	var edit: SlopitectModule = _lib.module("textEdit") if _lib else ctx["modules"].module("textEdit")
 	return edit if edit != null and edit.has_method("insert") else null
 
 
@@ -261,9 +262,8 @@ func _take() -> Dictionary:
 
 # What the display line says.
 func _display() -> String:
-	var line := "> " + (_text if _text.length() <= SHOWN else "..." + _text.right(SHOWN))
-	if _edit() != null:
-		line = "> " + _edit().call("display", SHOWN)
+	var edit := _edit()
+	var line: String = "> " + (edit.call("display", SHOWN) if edit != null else _text if _text.length() <= SHOWN else "..." + _text.right(SHOWN))
 	if _line().is_empty():
 		line = "> type here"
 	return line + ("  [Shift]" if _shift else "")
