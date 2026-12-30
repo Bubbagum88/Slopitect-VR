@@ -51,6 +51,7 @@ var _next_id := 1
 var _running := 0
 var _found: Array = []  # addresses from the newest searches, oldest first
 var _lib: SlopitectModule
+var _closing := false  # unloading: every request still running gives up
 
 
 func setup() -> String:
@@ -77,6 +78,19 @@ func lib_ready(lib) -> void:
 	_home = folder
 
 
+# Unloading: each request still running ends now with "net was unloaded",
+# so whoever awaits fetch(), a search or a read gets an answer instead of
+# waiting forever on a request that's gone.
+func _exit_tree() -> void:
+	_closing = true
+	for child in get_children():
+		var http := child as HTTPRequest
+		if http != null:
+			http.cancel_request()
+			http.request_completed.emit(HTTPRequest.RESULT_REQUEST_FAILED, 0, PackedStringArray(), PackedByteArray())
+	_lib = null
+
+
 # Whether a URL is on an allowed host (https, and the host followed by "/",
 # so no other port, no login part and no look-alike longer name gets in).
 func allowed(url: String) -> bool:
@@ -91,12 +105,7 @@ func allowed(url: String) -> bool:
 func fetch(url: String, path: String, max_bytes: int = MAX_BYTES) -> String:
 	if not allowed(url):
 		return "refused %s: only https from %s is allowed (net_config on the PC adds hosts)" % [url, ", ".join(hosts)]
-	var http := HTTPRequest.new()
-	http.use_threads = true
-	http.timeout = TIMEOUT
-	http.max_redirects = 0  # each redirect is checked here instead
-	http.body_size_limit = max_bytes
-	add_child(http)
+	var http := _new_request(max_bytes)
 	var part := path + ".part"
 	http.download_file = part
 	var problem: String = (await _follow(http, url, max_bytes, allowed))[0]
@@ -114,10 +123,14 @@ func fetch(url: String, path: String, max_bytes: int = MAX_BYTES) -> String:
 func _follow(http: HTTPRequest, url: String, max_bytes: int, may_go: Callable) -> Array:
 	var at := url
 	for hop in MAX_REDIRECTS + 1:
+		if _closing:
+			break
 		var started := http.request(at, ["User-Agent: " + USER_AGENT])
 		if started != OK:
 			return ["couldn't start the request to %s (error %d)" % [at, started], at, PackedStringArray(), PackedByteArray()]
 		var reply: Array = await http.request_completed
+		if _closing:
+			break
 		var result: int = reply[0]
 		var code: int = reply[1]
 		var problem := ""
@@ -140,21 +153,30 @@ func _follow(http: HTTPRequest, url: String, max_bytes: int, may_go: Callable) -
 		elif code != 200:
 			problem = "%s answered HTTP %d" % [at, code]
 		return [problem, at, reply[2], reply[3]]
+	if _closing:
+		return ["net was unloaded before %s finished" % at, at, PackedStringArray(), PackedByteArray()]
 	return ["%s redirected more than %d times" % [url, MAX_REDIRECTS], at, PackedStringArray(), PackedByteArray()]
 
 
 # Gets url into memory (for search and read). Returns [problem, address it
 # ended at, headers, body].
 func _download_text(url: String, max_bytes: int, may_go: Callable) -> Array:
-	var http := HTTPRequest.new()
-	http.use_threads = true
-	http.timeout = TIMEOUT
-	http.max_redirects = 0
-	http.body_size_limit = max_bytes
-	add_child(http)
+	var http := _new_request(max_bytes)
 	var got: Array = await _follow(http, url, max_bytes, may_go)
 	http.queue_free()
 	return got
+
+
+# One request's HTTPRequest, on a thread, that stops at every redirect so
+# _follow can check where it goes. The caller frees it when it's done.
+func _new_request(max_bytes: int) -> HTTPRequest:
+	var http := HTTPRequest.new()
+	http.use_threads = true
+	http.timeout = TIMEOUT
+	http.max_redirects = 0  # each redirect is checked in _follow instead
+	http.body_size_limit = max_bytes
+	add_child(http)
+	return http
 
 
 func _location(headers: PackedStringArray, from: String) -> String:
@@ -178,7 +200,7 @@ func _fetch_command(request: Dictionary) -> Dictionary:
 		return {"ok": false, "error": "\"url\" must be an https address"}
 	if not allowed(url):
 		return {"ok": false, "error": "refused %s: only https from %s is allowed (net_config on the PC adds hosts)" % [url, ", ".join(hosts)]}
-	var host: String = url.substr(8).get_slice("/", 0)
+	var host := _host(url)
 	var file = request.get("file", url.get_slice("?", 0).get_slice("#", 0).get_file())
 	if not _good_file(file):
 		return {"ok": false, "error": "\"file\" must be a name of letters, digits, . _ - and / for folders (no .. and not starting with /), up to 200 characters"}
@@ -242,13 +264,26 @@ func search(query: String, count: int = SEARCH_RESULTS) -> Array:
 	return ["", found]
 
 
+# Each pattern is compiled once and kept (search and read run them on every
+# page, several times per result), not compiled again on every call.
+static var _patterns := {}
+
+
+static func _rx(pattern: String) -> RegEx:
+	var found: RegEx = _patterns.get(pattern)
+	if found == null:
+		found = RegEx.create_from_string(pattern)
+		_patterns[pattern] = found
+	return found
+
+
 # The results on a DuckDuckGo results page: each one's link (class
 # result__a, through DuckDuckGo's /l/?uddg= redirect) and snippet. Adverts
 # (links to duckduckgo.com/y.js) are left out.
 static func parse_results(page: String) -> Array:
-	var links := RegEx.create_from_string("(?s)<a\\s[^>]*class=\"result__a\"[^>]*>(.*?)</a>")
-	var snippets := RegEx.create_from_string("(?s)class=\"result__snippet\"[^>]*>(.*?)</(?:a|div|td)>")
-	var href := RegEx.create_from_string("href=\"([^\"]+)\"")
+	var links := _rx("(?s)<a\\s[^>]*class=\"result__a\"[^>]*>(.*?)</a>")
+	var snippets := _rx("(?s)class=\"result__snippet\"[^>]*>(.*?)</(?:a|div|td)>")
+	var href := _rx("href=\"([^\"]+)\"")
 	var found := []
 	# Each result's snippet comes after its link and before the next link.
 	for link in links.search_all(page):
@@ -286,24 +321,28 @@ func _host(url: String) -> String:
 
 # A page's readable text: no scripts, styles or tags, one line per block.
 static func page_text(page: String) -> Dictionary:
-	var title := RegEx.create_from_string("(?is)<title[^>]*>(.*?)</title>").search(page)
-	var text := RegEx.create_from_string("(?is)<(script|style|noscript|svg|head)\\b.*?</\\1\\s*>|<!--.*?-->").sub(page, " ", true)
-	text = RegEx.create_from_string("(?i)<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\\b[^>]*>").sub(text, "\n", true)
-	text = _unescape(RegEx.create_from_string("(?s)<[^>]*>").sub(text, " ", true))
-	text = RegEx.create_from_string("[ \\t\\r\\f\u00a0]+").sub(text, " ", true)
-	text = RegEx.create_from_string(" ?\\n[ \\n]*").sub(text, "\n", true)
+	var title := _rx("(?is)<title[^>]*>(.*?)</title>").search(page)
+	var text := _rx("(?is)<(script|style|noscript|svg|head)\\b.*?</\\1\\s*>|<!--.*?-->").sub(page, " ", true)
+	text = _rx("(?i)<(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\\b[^>]*>").sub(text, "\n", true)
+	text = _unescape(_rx("(?s)<[^>]*>").sub(text, " ", true))
+	text = _rx("[ \\t\\r\\f\u00a0]+").sub(text, " ", true)
+	text = _rx(" ?\\n[ \\n]*").sub(text, "\n", true)
 	return {"title": _text_of(title.get_string(1)) if title else "", "text": text.strip_edges()}
 
 
 static func _text_of(html: String) -> String:
-	var text := _unescape(RegEx.create_from_string("(?s)<[^>]*>").sub(html, "", true))
-	return RegEx.create_from_string("\\s+").sub(text, " ", true).strip_edges()
+	var text := _unescape(_rx("(?s)<[^>]*>").sub(html, "", true))
+	return _rx("\\s+").sub(text, " ", true).strip_edges()
 
 
 static func _unescape(text: String) -> String:
+	if not text.contains("&"):
+		return text  # nothing escaped (most titles and snippets)
 	for entity in [["&lt;", "<"], ["&gt;", ">"], ["&quot;", "\""], ["&#39;", "'"], ["&apos;", "'"], ["&nbsp;", " "]]:
 		text = text.replace(entity[0], entity[1])
-	var numbers := RegEx.create_from_string("&#(x[0-9a-fA-F]+|[0-9]+);")
+	if not text.contains("&#"):
+		return text.replace("&amp;", "&")
+	var numbers := _rx("&#(x[0-9a-fA-F]+|[0-9]+);")
 	var out := ""
 	var last := 0
 	for found in numbers.search_all(text):

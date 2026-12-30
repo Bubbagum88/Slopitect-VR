@@ -2,18 +2,27 @@ extends SlopitectModule
 
 # Wave at the avatar and it waves back. Make a finger gun near it (grip
 # curled, trigger untouched) and it puts its hands up.
+#
+# Idle means off: a slow look (LOOK times a second) checks whether a hand is
+# anywhere near the avatar, and only then does the per-frame gesture check
+# run. With your hands away from it, greet costs nothing per frame.
 
-const NEAR := 2.0  # m, how close a hand must be to the avatar
+const NEAR := 2.0  # m, how close a hand must be to the avatar (sideways)
+const NEAR_UP := 1.5  # m, and up or down
 const SWING := 0.1  # m a hand must travel to count as a swing
 const WAVE_SWINGS := 3  # reversals within about 1.5 s make a wave
+const WAVE_WINDOW := 1.5  # s
 const GUN_GRIP := 0.6  # how far the grip must be squeezed
 const GUN_HOLD := 0.4  # s the gun pose must hold
 const COOL := 3.0  # s before the avatar reacts again
+const LOOK := 0.25  # s between "is a hand near?" looks while idle
+const HANDS := ["left", "right"]
 
 var _lib: SlopitectModule
 var _avatar: SlopitectModule
 var _controls: SlopitectModule
-var _grab = null  # grab.gd: holds the things the hands have picked up
+var _grab: SlopitectModule = null  # grab.gd: holds the things the hands have picked up
+var _look: Timer
 var _cool := 0.0
 var _hold := {"left": 0.0, "right": 0.0}
 var _swing := {"left": {}, "right": {}}
@@ -21,6 +30,11 @@ var _swing := {"left": {}, "right": {}}
 
 func setup() -> String:
 	set_process(false)
+	_look = Timer.new()
+	_look.name = "GreetLook"
+	_look.wait_time = LOOK
+	_look.timeout.connect(_look_for_hands)
+	add_child(_look)
 	return ""
 
 
@@ -29,82 +43,145 @@ func lib_ready(lib) -> void:
 	if lib == null:
 		_avatar = null
 		_controls = null
-		set_process(false)
+		_grab = null
+		_update()
 		return
 	lib.watch(self, "avatar", _avatar_here, _avatar_gone)
 	lib.watch(self, "controls", _controls_here, _controls_gone)
 	lib.watch(self, "grab", _grab_here, _grab_gone)
 
 
-func _grab_here(m) -> void:
-	_grab = m
-
-
-func _grab_gone(_m) -> void:
-	_grab = null
-
-
 func _avatar_here(m: SlopitectModule) -> void:
 	_avatar = m
-	set_process(_avatar != null and _controls != null)
+	_update()
 
 
 func _avatar_gone(_m: SlopitectModule) -> void:
 	_avatar = null
-	set_process(false)
+	_update()
 
 
 func _controls_here(m: SlopitectModule) -> void:
 	_controls = m
-	set_process(_avatar != null and _controls != null)
+	_update()
 
 
 func _controls_gone(_m: SlopitectModule) -> void:
 	_controls = null
-	set_process(false)
+	_update()
+
+
+func _grab_here(m: SlopitectModule) -> void:
+	_grab = m
+
+
+func _grab_gone(_m: SlopitectModule) -> void:
+	_grab = null
+
+
+# Watching needs both the avatar and the controls; without them greet is off.
+func _update() -> void:
+	var can := _avatar != null and _controls != null
+	if not can:
+		set_process(false)
+		_forget()
+		if _look and not _look.is_stopped():
+			_look.stop()
+	elif _look and _look.is_stopped() and not is_processing():
+		_look.start()
 
 
 func _exit_tree() -> void:
+	set_process(false)
+	if is_instance_valid(_look):
+		_look.stop()
+		_look.queue_free()
 	_avatar = null
 	_controls = null
+	_grab = null
+
+
+# The avatar's spot, or null when it has none right now.
+func _avatar_at():
+	if _avatar == null:
+		return null
+	var root: Node3D = _avatar.root()
+	return root.global_position if root != null and root.is_inside_tree() else null
+
+
+func _near(p: Vector3, at: Vector3) -> bool:
+	return Vector2(p.x - at.x, p.z - at.z).length() < NEAR and absf(p.y - at.y) < NEAR_UP
+
+
+func _hand_near(at: Vector3) -> bool:
+	for hand in HANDS:
+		var c := ctx[hand] as XRController3D
+		if c != null and _near(c.global_position, at):
+			return true
+	return false
+
+
+# Idle: a hand came near, so watch every frame.
+func _look_for_hands() -> void:
+	var at = _avatar_at()
+	if at != null and _hand_near(at):
+		_look.stop()
+		set_process(true)
+
+
+func _forget() -> void:
+	for hand in HANDS:
+		_swing[hand].clear()
+		_hold[hand] = 0.0
 
 
 func _process(delta: float) -> void:
-	if _avatar == null or _controls == null:
+	var at = _avatar_at()
+	if at == null or _controls == null:
+		_go_idle()
 		return
-	var root: Node3D = _avatar.root()
-	if root == null:
-		return
-	var at: Vector3 = root.global_position
 	_cool = maxf(_cool - delta, 0.0)
-	for hand in ["left", "right"]:
+	var any_near := false
+	for hand in HANDS:
 		var c := ctx[hand] as XRController3D
 		if c == null:
 			continue
 		var p := c.global_position
-		var near := Vector2(p.x - at.x, p.z - at.z).length() < NEAR and absf(p.y - at.y) < 1.5
-		if not near:
-			# Away from the avatar neither gesture can count: forget them
-			# without working out the hand's place or reading its buttons.
-			_wave(hand, 0.0, false)
+		if not _near(p, at):
+			# Away from the avatar neither gesture can count.
+			_swing[hand].clear()
 			_hold[hand] = 0.0
 			continue
+		any_near = true
 		# Wave: the hand swings side to side near the avatar.
-		if _wave(hand, (ctx["camera"].global_transform.affine_inverse() * p).x, near) and _cool <= 0.0:
-			_avatar.set_state("wave", 2.5)
-			_avatar.set_emotion("cute", 2.5)
-			_cool = COOL
-		# Finger gun: grip curled, trigger untouched, held a moment. Not while a hand holds something.
-		var gun: bool = near and _controls.value(hand, "grip") >= GUN_GRIP \
+		if _wave(hand, (ctx["camera"].global_transform.affine_inverse() * p).x, true) and _cool <= 0.0:
+			_react("wave", "cute", 2.5)
+		# Finger gun: grip curled, trigger untouched, aimed at the face, held a
+		# moment. Not while a hand holds something (checked last: it's a list).
+		var gun: bool = _controls.value(hand, "grip") >= GUN_GRIP \
 			and _controls.value(hand, "trigger") < 0.1 \
 			and _controls.value(hand, "trigger_touch") == 0.0 \
-			and (_grab == null or _grab.held().is_empty()) and _aimed_at(c, at)
+			and _aimed_at(c, at) and (_grab == null or _grab.held().is_empty())
 		_hold[hand] = _hold[hand] + delta if gun else 0.0
 		if _hold[hand] >= GUN_HOLD and _cool <= 0.0:
-			_avatar.set_state("hands_up", 3.0)
-			_avatar.set_emotion("surprised", 3.0)
-			_cool = COOL
+			_react("hands_up", "surprised", 3.0)
 			_hold[hand] = 0.0
+	if not any_near and _cool <= 0.0:
+		_go_idle()
+
+
+func _react(state: String, emotion: String, seconds: float) -> void:
+	_avatar.set_state(state, seconds)
+	_avatar.set_emotion(emotion, seconds)
+	_cool = COOL
+
+
+# Back to the slow look (the cool-down has run out, so nothing is lost).
+func _go_idle() -> void:
+	set_process(false)
+	_forget()
+	if _avatar != null and _controls != null and _look.is_stopped():
+		_look.start()
 
 
 # True when the hand points at the avatar's face.
@@ -120,10 +197,9 @@ func _wave(hand: String, x: float, near: bool) -> bool:
 		return false
 	var now := Time.get_ticks_msec() / 1000.0
 	if s.is_empty():
-		s = {"dir": 0, "peak": x, "swings": 0, "t": now}
-		_swing[hand] = s
+		s.merge({"dir": 0, "peak": x, "swings": 0, "t": now})
 		return false
-	if now - s.t > 1.5:
+	if now - s.t > WAVE_WINDOW:
 		s.swings = 0
 		s.t = now
 	var turned := false
