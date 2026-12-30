@@ -1,0 +1,301 @@
+extends SlopitectModule
+# Headless checks for extractor.gd. Run:
+#   tests/run.sh controls vrui audio lib tools inspect textures assets extractor zz_extractor
+# It makes its own sources (pictures and sounds drawn here, packed into a zip,
+# a zip inside it, a tar.gz and a folder): no outside files are needed.
+var _fails := 0
+var _passes := 0
+var _home := ""
+
+
+func setup() -> String:
+	_go.call_deferred()
+	return ""
+
+
+func _check(what: String, ok: bool, detail = "") -> void:
+	print(("PASS " if ok else "FAIL ") + what + ("" if ok else "  " + str(detail)))
+	if ok: _passes += 1
+	else: _fails += 1
+
+
+func _r(q: Dictionary) -> Dictionary:
+	var r = ctx["server"].run(q)
+	if r.get("wait") is SlopitectPending:
+		var p: SlopitectPending = r["wait"]
+		r = p.result if p.finished else await p.done
+	return r
+
+
+func _frames(n: int) -> void:
+	for i in n: await get_tree().process_frame
+
+
+# --- Test files, made here ----------------------------------------------------------------
+
+func _png(color: Color, size := 8) -> PackedByteArray:
+	var image := Image.create(size, size, false, Image.FORMAT_RGBA8)
+	image.fill(color)
+	return image.save_png_to_buffer()
+
+
+func _wav(samples := 800) -> PackedByteArray:
+	var data := PackedByteArray()
+	data.resize(samples * 2)
+	for i in samples:
+		data.encode_s16(i * 2, int(sin(i * 0.3) * 8000))
+	var out := PackedByteArray()
+	out.append_array("RIFF".to_ascii_buffer())
+	var n := PackedByteArray(); n.resize(4); n.encode_u32(0, 36 + data.size()); out.append_array(n)
+	out.append_array("WAVEfmt ".to_ascii_buffer())
+	var fmt := PackedByteArray(); fmt.resize(20)
+	fmt.encode_u32(0, 16); fmt.encode_u16(4, 1); fmt.encode_u16(6, 1); fmt.encode_u32(8, 8000); fmt.encode_u32(12, 16000); fmt.encode_u16(16, 2); fmt.encode_u16(18, 16)
+	out.append_array(fmt)
+	out.append_array("data".to_ascii_buffer())
+	n.encode_u32(0, data.size()); out.append_array(n)
+	out.append_array(data)
+	return out
+
+
+func _zip(path: String, files: Dictionary) -> void:
+	var zip := ZIPPacker.new()
+	zip.open(path)
+	for name in files:
+		zip.start_file(name)
+		zip.write_file(files[name])
+		zip.close_file()
+	zip.close()
+
+
+func _tar(files: Dictionary) -> PackedByteArray:
+	var out := PackedByteArray()
+	for name in files:
+		var data: PackedByteArray = files[name]
+		var header := PackedByteArray(); header.resize(512)
+		var n: PackedByteArray = name.to_utf8_buffer()
+		for i in n.size(): header[i] = n[i]
+		var size_text := ("%011o" % data.size()).to_ascii_buffer()
+		for i in size_text.size(): header[124 + i] = size_text[i]
+		header[156] = 0x30
+		var magic := "ustar".to_ascii_buffer()
+		for i in magic.size(): header[257 + i] = magic[i]
+		out.append_array(header)
+		out.append_array(data)
+		var pad := (512 - data.size() % 512) % 512
+		var zeros := PackedByteArray(); zeros.resize(pad); out.append_array(zeros)
+	var end := PackedByteArray(); end.resize(1024); out.append_array(end)
+	return out
+
+
+func _write(path: String, data: PackedByteArray) -> void:
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	f.store_buffer(data)
+	f.close()
+
+
+# A small box as a .glb, and as a .gltf with its .bin beside it.
+func _models() -> Dictionary:
+	var root := Node3D.new()
+	var box := MeshInstance3D.new()
+	box.mesh = BoxMesh.new()
+	box.name = "Box"
+	root.add_child(box)
+	box.owner = root
+	var doc := GLTFDocument.new()
+	var state := GLTFState.new()
+	doc.append_from_scene(root, state)
+	var glb := doc.generate_buffer(state)
+	var dir := OS.get_user_data_dir() + "/zz_gltf"
+	DirAccess.make_dir_recursive_absolute(dir)
+	var doc2 := GLTFDocument.new()
+	var state2 := GLTFState.new()
+	doc2.append_from_scene(root, state2)
+	doc2.write_to_filesystem(state2, dir + "/crate.gltf")
+	root.free()
+	var out := {"glb": glb, "gltf": FileAccess.get_file_as_bytes(dir + "/crate.gltf")}
+	for f in DirAccess.get_files_at(dir):
+		if f.ends_with(".bin"):
+			out["bin_name"] = f
+			out["bin"] = FileAccess.get_file_as_bytes(dir + "/" + f)
+	return out
+
+
+func _names() -> Array:
+	return ctx["modules"].module("extractor").entries().map(func(e): return e["n"])
+
+
+func _entry(name_part: String) -> Dictionary:
+	for e in ctx["modules"].module("extractor").entries():
+		if e["n"].ends_with(name_part):
+			return e
+	return {}
+
+
+func _go() -> void:
+	await get_tree().create_timer(0.8).timeout
+	_home = OS.get_user_data_dir() + "/files_home"
+	var ex = ctx["modules"].module("extractor")
+	_check("loaded and idle", ex != null and not ex.is_processing() and not ex.is_physics_processing())
+	_check("made its folders", DirAccess.dir_exists_absolute(_home + "/extract/in") and DirAccess.dir_exists_absolute(_home + "/extract/out"))
+	var info: Dictionary = ex.settings_info()
+	var labels_ok := true
+	for s in info["settings"]:
+		labels_ok = labels_ok and s["label"].length() <= 40
+	_check("settings section, labels 40 or less", info["settings"].size() == 2 and labels_ok, info)
+	_check("menu tile", ex.menu_info().get("label") == "Extractor")
+
+	# The sources.
+	var red := _png(Color.RED, 8)
+	var blue := _png(Color.BLUE, 16)
+	var wav := _wav()
+	var junk := PackedByteArray(); junk.resize(3000); junk.fill(0x11)
+	var blob := PackedByteArray()
+	blob.append_array(junk); blob.append_array(red); blob.append_array(junk); blob.append_array(wav); blob.append_array(junk)
+	var inner_path := _home + "/extract/tmp_inner.zip"
+	_zip(inner_path, {"deep/blue.png": blue})
+	var inner := FileAccess.get_file_as_bytes(inner_path)
+	DirAccess.remove_absolute(inner_path)
+	var models := _models()
+	_zip(_home + "/extract/in/pack.apk", {
+		"models/box.glb": models["glb"], "models/crate/crate.gltf": models["gltf"], "models/crate/" + models.get("bin_name", "none.bin"): models.get("bin", PackedByteArray()),
+		"res/tex/red.png": red, "res/snd/beep.wav": wav, "assets/blob.bin": blob,
+		"assets/inner.zip": inner, "assets/noname": red, "../evil.png": red, "notes.txt": "hello".to_utf8_buffer(),
+	})
+	var green := _png(Color.GREEN, 4)
+	_write(_home + "/extract/in/bundle.tar.gz", _tar({"x/green.png": green, "x/readme.txt": "hi".to_utf8_buffer()}).compress(FileAccess.COMPRESSION_GZIP))
+	_write(_home + "/extract/in/loose/a.png", blue)
+	_write(_home + "/extract/in/loose/sub/b.json", "{}".to_utf8_buffer())
+
+	var r := await _r({"cmd": "extract_sources"})
+	var source_names: Array = r.get("sources", []).map(func(s): return s["name"])
+	_check("lists the sources", source_names == ["bundle.tar.gz", "loose", "pack.apk"], r)
+	r = await _r({"cmd": "extract_open", "source": "../files.json"})
+	_check("a name outside extract/in is refused", not r.get("ok", true), r)
+	r = await _r({"cmd": "extract_open", "source": "nothing.zip"})
+	_check("a missing source is refused", not r.get("ok", true), r)
+
+	# An APK (a zip), with a zip inside it.
+	r = await _r({"cmd": "extract_open", "source": "pack.apk"})
+	_check("opens an apk", r.get("ok", false) and r.get("source") == "pack.apk", r)
+	var names := _names()
+	_check("lists the apk's files", "pack.apk!/res/tex/red.png" in names and "pack.apk!/res/snd/beep.wav" in names, names)
+	_check("opens a zip inside it", "pack.apk!/assets/inner.zip!/deep/blue.png" in names, names)
+	_check("kinds", _entry("red.png").get("kind") == "image" and _entry("beep.wav").get("kind") == "sound" and _entry("inner.zip").get("kind") == "archive" and _entry("notes.txt").get("kind") == "text", r.get("kinds"))
+	_check("a file with no name to go by is known by its bytes", _entry("assets/noname").get("kind") == "image", _entry("assets/noname"))
+	_check("sizes from the zip's directory", _entry("red.png").get("size") == red.size(), _entry("red.png"))
+	_check("no carving while it's off", not names.any(func(n): return "#" in n))
+	r = await _r({"cmd": "extract_list", "kind": "image"})
+	_check("extract_list by kind", r.get("ok", false) and r.get("count") == 4, r)
+	r = await _r({"cmd": "extract_list", "match": "BEEP"})
+	_check("extract_list by name", r.get("count") == 1, r)
+	_check("bytes() reads from the zip", ex.bytes(_entry("red.png")) == red)
+
+	r = await _r({"cmd": "extract_run", "kind": "image"})
+	var out := _home + "/extract/out/pack.apk"
+	_check("extracts the pictures", r.get("ok", false) and r.get("count") == 4 and r.get("failed") == 0, r)
+	_check("keeps folders", FileAccess.get_file_as_bytes(out + "/pack.apk.d/res/tex/red.png") == red)
+	_check("a zip's insides go in NAME.d", FileAccess.get_file_as_bytes(out + "/pack.apk.d/assets/inner.zip.d/deep/blue.png") == blue)
+	_check("a name with no extension gets one", FileAccess.file_exists(out + "/pack.apk.d/assets/noname.png"))
+	_check("../ in a name stays inside the out folder", FileAccess.file_exists(out + "/pack.apk.d/evil.png")
+		and not FileAccess.file_exists(_home + "/extract/out/evil.png") and not FileAccess.file_exists(_home + "/extract/evil.png"))
+	_check("sounds weren't copied", not FileAccess.file_exists(out + "/pack.apk.d/res/snd/beep.wav"))
+	r = await _r({"cmd": "extract_run", "names": ["pack.apk!/res/snd/beep.wav"]})
+	_check("extracts one by name", r.get("count") == 1 and FileAccess.get_file_as_bytes(out + "/pack.apk.d/res/snd/beep.wav") == wav, r)
+
+	# Carving: the picture and sound hidden in blob.bin.
+	r = await _r({"cmd": "extract_set", "carve": true})
+	_check("carve setting", r.get("ok", false) and ex.settings["carve"] and FileAccess.get_file_as_string("user://extractor.json").contains("\"carve\": true"), r)
+	r = await _r({"cmd": "extract_set", "carve": "yes"})
+	_check("bad setting refused", not r.get("ok", true))
+	r = await _r({"cmd": "extract_open", "source": "pack.apk"})
+	var png_at := "pack.apk!/assets/blob.bin#%06x.png" % junk.size()
+	var wav_at := "pack.apk!/assets/blob.bin#%06x.wav" % (junk.size() * 2 + red.size())
+	names = _names()
+	_check("carves a png", png_at in names, names)
+	_check("carves a wav", wav_at in names, names)
+	_check("carved png is whole", ex.bytes(_entry(png_at.get_file())) == red)
+	_check("carved wav is whole", ex.bytes(_entry(wav_at.get_file())) == wav)
+	await _r({"cmd": "extract_set", "carve": false})
+
+	# A tar.gz and a folder.
+	r = await _r({"cmd": "extract_open", "source": "bundle.tar.gz"})
+	names = _names()
+	_check("opens a tar.gz", "bundle.tar.gz!/bundle.tar!/x/green.png" in names, names)
+	_check("reads from the tar", ex.bytes(_entry("x/green.png")) == green)
+	r = await _r({"cmd": "extract_run"})
+	_check("extracts from the tar", r.get("ok", false) and FileAccess.get_file_as_bytes(_home + "/extract/out/bundle.tar.gz/bundle.tar.gz.d/bundle.tar.d/x/green.png") == green, r)
+	r = await _r({"cmd": "extract_open", "source": "loose"})
+	names = _names()
+	_check("opens a folder", names == ["a.png", "sub/b.json"], names)
+
+	# The window.
+	await _r({"cmd": "extract_open", "source": "pack.apk"})
+	r = await _r({"cmd": "extract_do", "act": "show"})
+	var panel: Dictionary = (await _r({"cmd": "ui_get", "id_panel": "extractor"})).get("panel", {})
+	_check("window opens on Files", r.get("ok", false) and panel.get("visible", false) and panel.get("page") == "Files", [r, panel.get("page")])
+	r = await _r({"cmd": "extract_do", "act": "kind", "kind": "image"})
+	_check("kind button", r.get("ok", false) and ex._kind == "image", r)
+	var thumb := "%s/extract/thumbs/%s.png" % [_home, ex._key(_entry("red.png"))]
+	for i in 60:
+		if FileAccess.file_exists(thumb): break
+		await _frames(2)
+	_check("thumbnails made off the main thread", FileAccess.file_exists(thumb))
+	_check("idle again after the job", ex._task == -1 and not ex.is_processing())
+	var index: int = ex.entries().find(_entry("beep.wav"))
+	r = await _r({"cmd": "extract_do", "act": "pick", "index": index})
+	_check("picking a sound plays it through audio.gd", r.get("ok", false) and r.get("id", -1) != -1, r)
+	index = ex.entries().find(_entry("red.png"))
+	r = await _r({"cmd": "extract_do", "act": "pick", "index": index})
+	_check("pick a picture", r.get("ok", false) and ex._picked == index, r)
+	r = await _r({"cmd": "extract_do", "act": "texture"})
+	_check("On shape with no shape picked says so", not r.get("ok", true) and "Inspect" in r.get("error", ""), r)
+	await _r({"cmd": "spawn", "shape": "box", "name": "zz_box", "position": [0, 1, -2]})
+	await _r({"cmd": "inspect_select", "name": "zz_box"})
+	r = await _r({"cmd": "extract_do", "act": "texture"})
+	var copied := "%s/downloads/extracted/pack.apk/%s.png" % [_home, ex._key(_entry("red.png"))]
+	_check("On shape puts the picture on the picked shape", r.get("ok", false) and FileAccess.file_exists(copied), r)
+	_check("textures.gd has it", JSON.stringify(await _r({"cmd": "textures_status"})).contains("extracted/pack.apk/"))
+	# Placing models through assets.gd.
+	index = ex.entries().find(_entry("models/box.glb"))
+	await _r({"cmd": "extract_do", "act": "pick", "index": index})
+	r = await _r({"cmd": "extract_do", "act": "place"})
+	var placed: Array = (await _r({"cmd": "assets_placed"})).get("placed", [])
+	_check("Place puts a glb in the world", r.get("ok", false) and placed.size() == 1 and placed[0].get("file") == "pack.apk/pack.apk.d/models/box.glb", [r, placed])
+	_check("the placed glb has its mesh", ctx["world"].find_child("Box", true, false) != null)
+	index = ex.entries().find(_entry("crate/crate.gltf"))
+	await _r({"cmd": "extract_do", "act": "pick", "index": index})
+	r = await _r({"cmd": "extract_do", "act": "place"})
+	_check("a gltf's .bin is copied with it", models.has("bin_name") and FileAccess.file_exists(out + "/pack.apk.d/models/crate/" + models.get("bin_name", "")), models.get("bin_name"))
+	_check("Place puts a gltf in the world", r.get("ok", false) and r.get("placed", {}).get("name") == "crate_1", r)
+	var moved := await _r({"cmd": "assets_move", "name": "crate_1", "position": [1, 0, -2]})
+	_check("placed models move like any", moved.get("ok", false) and moved["placed"].get("file") == "pack.apk/pack.apk.d/models/crate/crate.gltf", moved)
+	r = await _r({"cmd": "assets_place", "file": "../files.json"})
+	_check("assets_place file stays in extract/out", not r.get("ok", true), r)
+	r = await _r({"cmd": "assets_place", "file": "pack.apk/pack.apk.d/res/tex/red.png"})
+	_check("assets_place file must be a model", not r.get("ok", true), r)
+	index = ex.entries().find(_entry("res/tex/red.png"))
+	await _r({"cmd": "extract_do", "act": "pick", "index": index})
+	r = await _r({"cmd": "extract_do", "act": "toggle"})
+	_check("toggle closes", not (await _r({"cmd": "ui_get", "id_panel": "extractor"}))["panel"]["visible"])
+
+	# The agent's skill for it names the real commands.
+	var repo := OS.get_environment("SLOPITECT_REPO")
+	var skill := FileAccess.get_file_as_string(repo + "/live-modules/agent_skills/slopitect-extract/SKILL.md") if not repo.is_empty() else ""
+	_check("the agent skill is there", skill.begins_with("---\nname: slopitect-extract\ndescription: "), repo)
+	var named := {}
+	var words := RegEx.create_from_string("extract_[a-z]+")
+	for m in words.search_all(skill):
+		named[m.get_string()] = true
+	var registered := Array(ctx["server"].commands()).filter(func(c): return c.begins_with("extract_"))
+	_check("every command the skill names exists", named.keys().all(func(c): return c in registered), [named.keys(), registered])
+	_check("the skill covers every command", registered.all(func(c): return named.has(c)), registered)
+
+	# Unload leaves nothing behind.
+	r = await _r({"cmd": "code_unload", "name": "extractor"})
+	await _frames(5)
+	_check("unload", r.get("ok", false) and not (await _r({"cmd": "extract_status"})).get("ok", false), r)
+	_check("window gone", (await _r({"cmd": "ui_get", "id_panel": "extractor"})).get("panel", {}).is_empty())
+
+	print("RESULT %d passed, %d failed" % [_passes, _fails])
+	get_tree().quit(_fails)

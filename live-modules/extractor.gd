@@ -1,0 +1,1307 @@
+extends SlopitectModule
+
+# Slopitect live module: extractor.
+# Opens files you put on the headset yourself and pulls the pictures,
+# sounds, models and text out of them, for testing in the workshop.
+#
+# Where things go (all inside the Slopitect folder, nothing else is read):
+#   extract/in/       put sources here (an .apk, .zip, .obb, a folder...),
+#                     from the PC with adb push, or files_copy (which asks
+#                     your Yes for anything outside the Slopitect folder)
+#   extract/out/NAME/ what's pulled out of source NAME, folders kept
+#   extract/thumbs/   small pictures for the window's tiles
+# What's pulled out stays on the headset: it's never in the repo, GitHub or
+# a backup (backups copy projects/ only).
+#
+# Sources it opens, by their first bytes rather than their names:
+#   zip and everything built on it (apk, jar, obb, pk3, aab...), gzip, tar,
+#   plain folders, and archives inside archives (up to MAX_DEPTH deep).
+#   With "carve" on, files it doesn't know are searched for PNG, JPEG,
+#   WebP, Ogg and WAV files hidden inside them (pack files with no
+#   directory of their own).
+# What it lists, by kind: image (png jpg webp bmp tga dds ktx), sound (ogg
+# wav mp3), model (glb gltf fbx obj), text, archive, other. Pictures get a
+# thumbnail; sounds play through audio.gd straight from the source; a
+# picture goes onto the shape picked with Inspect through textures.gd
+# (copied as a PNG under downloads/extracted/); a glb, gltf or fbx model is
+# copied out (a gltf with the files it points to) and placed in front of you
+# through assets.gd (assets_place file), saved with the world like its own
+# models. Only generic file formats:
+# nothing here knows any one game's or engine's own pack format.
+#
+# The work (listing, thumbnails, extracting) runs on a worker thread, one
+# job at a time, so a big APK doesn't stall the headset. Nothing runs per
+# frame; idle is off.
+#
+# Commands: extract_sources, extract_open, extract_list, extract_run,
+# extract_status, extract_do (the window), extract_set (settings).
+# GDScript API: sources(), open(source) -> pending, entries(), bytes(entry),
+# signal opened(source, count), signal extracted(source, count, folder).
+
+signal opened(source: String, count: int)
+signal extracted(source: String, count: int, folder: String)
+
+const PANEL := "extractor"
+const PAGES := ["Sources", "Files"]
+const KINDS := ["image", "sound", "model", "text", "archive", "other"]
+const KIND_LABELS := {"": "All", "image": "Pictures", "sound": "Sounds", "model": "Models", "text": "Text", "archive": "Archives", "other": "Other"}
+const EXT_KIND := {
+	"png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "bmp": "image", "tga": "image", "dds": "image", "ktx": "image", "ktx2": "image",
+	"ogg": "sound", "wav": "sound", "mp3": "sound",
+	"glb": "model", "gltf": "model", "fbx": "model", "obj": "model", "mtl": "model",
+	"txt": "text", "json": "text", "xml": "text", "csv": "text", "ini": "text", "cfg": "text", "md": "text", "yaml": "text", "yml": "text", "lua": "text", "html": "text", "properties": "text",
+	"zip": "archive", "apk": "archive", "jar": "archive", "obb": "archive", "pk3": "archive", "aab": "archive", "gz": "archive", "tgz": "archive", "tar": "archive",
+}
+const COLUMNS := 4
+const PER_PAGE := 12
+const TILE := [0.11, 0.115]
+const NAV_BUTTON := [0.1, 0.05]
+const INFO_WIDTH := 0.14
+const THUMB_PX := 128
+const MAX_DEPTH := 3  # archives inside archives
+const MAX_ENTRIES := 50000
+const MAX_INNER_BYTES := 256 * 1024 * 1024  # an archive inside an archive is copied out to be opened
+const MAX_GZIP_BYTES := 256 * 1024 * 1024
+const MAX_CARVE_FILE := 2 * 1024 * 1024 * 1024
+const MAX_CARVED := 5000
+const CARVE_CHUNK := 1024 * 1024  # as hex text it's 8 MB while searched
+const MAX_SEGMENT := 80
+const SETTINGS_PATH := "user://extractor.json"
+const DEFAULTS := {"carve": false, "thumbnails": true}
+
+var settings := DEFAULTS.duplicate()
+var _lib = null
+var _home := ""  # the Slopitect folder, once lib is there
+var _source := ""  # the source that's open
+var _entries: Array = []  # its entries: {n, size, kind, ext, how, path, inner, off, len}
+var _open_problems: PackedStringArray = []
+var _status := ""
+var _kind := ""  # the kind the Files tab shows ("" all)
+var _page := {"Sources": 0, "Files": 0}
+var _picked := -1  # the entry picked in the Files tab
+var _task := -1  # the worker's task id, -1 when idle
+var _cancel := false
+var _job := ""  # what the worker does
+var _job_pending: SlopitectPending = null
+var _serial := 0  # which job's answer is current (a stopped one's is dropped)
+var _thumb_failed := {}  # thumbnail path -> true: not a picture it can read
+var _thumb_wanted := {}  # entry index -> true, made on the next thumbnail job
+var _shown_page := ""
+var _place_after := ""  # a model to place once its copy job is done (its path under extract/out/)
+
+
+func setup() -> String:
+	register("extract_sources", _sources_command, "the sources in the Slopitect folder's extract/in/ (files and folders you put there to pull assets out of)")
+	register("extract_open", _open_command, "open a source from extract/in/ and list what's inside (archives inside archives too): source")
+	register("extract_list", _list_command, "what the open source holds: optional kind (image, sound, model, text, archive, other), page (from 1), match (text in the name)")
+	register("extract_run", _run_command, "copy files out of the open source into extract/out/SOURCE/: optional kind, match, or names [..]")
+	register("extract_status", _status_command, "the open source, counts by kind, the job running and the last thing it did")
+	register("extract_do", _do, "the Extractor window: act = toggle, show, hide, open (source), page (tab, page: next/prev/number), kind (optional kind; none cycles), pick (index), extract (the kind shown), play, texture (the picked picture on the shape picked with Inspect), stop")
+	register("extract_set", _set_command, "extractor settings: carve (true/false: search unknown files for hidden pictures and sounds), thumbnails (true/false)")
+	set_process(false)
+	set_physics_process(false)
+	return ""
+
+
+func lib_ready(lib) -> void:
+	_lib = lib
+	if lib == null:
+		_home = ""
+		return
+	_home = lib.home()
+	_load_settings()
+	for folder in ["/extract/in", "/extract/out", "/extract/thumbs", "/extract/tmp"]:
+		var made := DirAccess.make_dir_recursive_absolute(_home + folder)
+		if made != OK:
+			push_error("Slopitect extractor: can't make %s%s (error %d)" % [_home, folder, made])
+	lib.follow(self, "vrui", "page_changed", _on_page)
+
+
+func _exit_tree() -> void:
+	_cancel = true
+	if _task != -1:
+		WorkerThreadPool.wait_for_task_completion(_task)
+		_task = -1
+	if _job_pending:
+		_job_pending.cancel("the extractor was unloaded")
+	if not _home.is_empty():
+		_clear_tmp()
+	if ctx["modules"].module(name) != null:
+		return  # the app is closing: the window stays for next time
+	ctx["server"].run({"cmd": "ui_remove", "id_panel": PANEL})
+
+
+func menu_info() -> Dictionary:
+	return {"id": "extractor", "label": "Extractor", "order": 32, "action": {"cmd": "extract_do", "act": "toggle"}}
+
+
+func settings_info() -> Dictionary:
+	return {"title": "Extractor", "order": 70, "settings": [
+		{"id": "carve", "type": "toggle", "label": "Search unknown files for assets", "value": settings["carve"], "set": {"cmd": "extract_set", "carve": "{value}"}},
+		{"id": "thumbnails", "type": "toggle", "label": "Picture thumbnails", "value": settings["thumbnails"], "set": {"cmd": "extract_set", "thumbnails": "{value}"}},
+	]}
+
+
+# --- GDScript API -------------------------------------------------------------------------
+
+func sources() -> Array:
+	var out := []
+	if _home.is_empty():
+		return out
+	var dir := DirAccess.open(_home + "/extract/in")
+	if dir == null:
+		return out
+	for each in dir.get_directories():
+		if not each.begins_with("."):
+			out.append({"name": each, "folder": true})
+	for each in dir.get_files():
+		if not each.begins_with("."):
+			out.append({"name": each, "folder": false, "size": FileAccess.get_size(_home + "/extract/in/" + each) if FileAccess.file_exists(_home + "/extract/in/" + each) else 0})
+	out.sort_custom(func(a, b): return a["name"] < b["name"])
+	return out
+
+
+func open(source: String) -> SlopitectPending:
+	var pending := SlopitectPending.new()
+	var problem := _start_open(source)
+	if not problem.is_empty():
+		pending.finish({"ok": false, "error": problem})
+		return pending
+	_job_pending = pending
+	return pending
+
+
+func entries() -> Array:
+	return _entries
+
+
+# An entry's bytes, read from wherever it sits (a file, a zip, part of a file).
+func bytes(entry: Dictionary) -> PackedByteArray:
+	match entry.get("how"):
+		"file":
+			return FileAccess.get_file_as_bytes(entry["path"])
+		"zip":
+			var zip := ZIPReader.new()
+			if zip.open(entry["path"]) != OK:
+				return PackedByteArray()
+			var out := zip.read_file(entry["inner"])
+			zip.close()
+			return out
+		"range":
+			var file := FileAccess.open(entry["path"], FileAccess.READ)
+			if file == null:
+				return PackedByteArray()
+			file.seek(entry["off"])
+			return file.get_buffer(entry["len"])
+	return PackedByteArray()
+
+
+# --- Commands --------------------------------------------------------------------------
+
+func _waiting() -> Dictionary:
+	return {"ok": false, "error": "the extractor is waiting for the lib module (load lib.gd)"}
+
+
+func _sources_command(_request: Dictionary) -> Dictionary:
+	if _home.is_empty():
+		return _waiting()
+	return {"ok": true, "folder": _home + "/extract/in", "sources": sources()}
+
+
+func _open_command(request: Dictionary) -> Dictionary:
+	var source = request.get("source")
+	if typeof(source) != TYPE_STRING:
+		return {"ok": false, "error": "\"source\" must be a name from extract_sources"}
+	var pending := open(source)
+	if pending.finished:
+		return pending.result
+	return {"ok": true, "wait": pending}
+
+
+func _list_command(request: Dictionary) -> Dictionary:
+	if _source.is_empty():
+		return {"ok": false, "error": "no source is open (extract_open)"}
+	var kind = request.get("kind", "")
+	if typeof(kind) != TYPE_STRING or not (kind.is_empty() or kind in KINDS):
+		return {"ok": false, "error": "\"kind\" must be one of %s" % [KINDS]}
+	var match_text = request.get("match", "")
+	if typeof(match_text) != TYPE_STRING:
+		return {"ok": false, "error": "\"match\" must be text"}
+	var shown := _filtered(kind, match_text)
+	var pages := maxi(1, ceili(shown.size() / 50.0))
+	var page = request.get("page", 1)
+	if typeof(page) not in [TYPE_INT, TYPE_FLOAT] or page < 1 or page > pages:
+		return {"ok": false, "error": "\"page\" must be 1 to %d" % pages}
+	var out := []
+	for i in range((int(page) - 1) * 50, mini(shown.size(), int(page) * 50)):
+		var e: Dictionary = _entries[shown[i]]
+		out.append({"index": shown[i], "name": e["n"], "kind": e["kind"], "size": e["size"]})
+	return {"ok": true, "source": _source, "count": shown.size(), "page": int(page), "pages": pages, "entries": out}
+
+
+func _run_command(request: Dictionary) -> Dictionary:
+	if _source.is_empty():
+		return {"ok": false, "error": "no source is open (extract_open)"}
+	var kind = request.get("kind", "")
+	if typeof(kind) != TYPE_STRING or not (kind.is_empty() or kind in KINDS):
+		return {"ok": false, "error": "\"kind\" must be one of %s" % [KINDS]}
+	var match_text = request.get("match", "")
+	if typeof(match_text) != TYPE_STRING:
+		return {"ok": false, "error": "\"match\" must be text"}
+	var chosen := _filtered(kind, match_text)
+	var names = request.get("names", null)
+	if names != null:
+		if typeof(names) != TYPE_ARRAY:
+			return {"ok": false, "error": "\"names\" must be a list of names from extract_list"}
+		var wanted := {}
+		for each in names:
+			wanted[str(each)] = true
+		chosen = chosen.filter(func(i): return wanted.has(_entries[i]["n"]))
+	if chosen.is_empty():
+		return {"ok": false, "error": "nothing in %s matches" % _source}
+	var pending := SlopitectPending.new()
+	var problem := _start("extract", _extract_job.bind(_entries.duplicate(true), chosen, _out_folder()))
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	_job_pending = pending
+	return {"ok": true, "wait": pending}
+
+
+func _status_command(_request: Dictionary) -> Dictionary:
+	return {"ok": true, "source": _source, "count": _entries.size(), "kinds": _counts(), "job": _job,
+		"status": _status, "problems": _open_problems.slice(0, 20), "settings": settings,
+		"out": "" if _source.is_empty() else _out_folder()}
+
+
+func _set_command(request: Dictionary) -> Dictionary:
+	var changed := false
+	for key in request:
+		if key in ["cmd", "id"]:
+			continue
+		if not DEFAULTS.has(key):
+			return {"ok": false, "error": "extract_set changes %s" % ", ".join(DEFAULTS.keys())}
+		if typeof(request[key]) != TYPE_BOOL:
+			return {"ok": false, "error": "\"%s\" must be true or false" % key}
+		settings[key] = request[key]
+		changed = true
+	if not changed:
+		return {"ok": false, "error": "nothing to change (extract_set changes %s)" % ", ".join(DEFAULTS.keys())}
+	_save_settings()
+	return {"ok": true, "settings": settings}
+
+
+func _do(request: Dictionary) -> Dictionary:
+	match request.get("act"):
+		"toggle":
+			var panel := _panel()
+			if panel.get("visible", false):
+				return _run({"cmd": "ui_show", "id_panel": PANEL, "visible": false})
+			return _show()
+		"show":
+			return _show()
+		"hide":
+			return _run({"cmd": "ui_show", "id_panel": PANEL, "visible": false})
+		"open":
+			var source = request.get("source")
+			if typeof(source) != TYPE_STRING:
+				return {"ok": false, "error": "\"source\" must be a name from extract_sources"}
+			var problem := _start_open(source)
+			if not problem.is_empty():
+				_say(problem)
+				return {"ok": false, "error": problem}
+			return _built("Files")
+		"page":
+			var tab = request.get("tab", "Files")
+			if not tab in PAGES:
+				return {"ok": false, "error": "\"tab\" must be one of %s" % [PAGES]}
+			var pages := _page_count(tab)
+			var to = request.get("page")
+			if to == "next":
+				_page[tab] = (_page[tab] + 1) % pages
+			elif to == "prev":
+				_page[tab] = (_page[tab] - 1 + pages) % pages
+			elif typeof(to) in [TYPE_INT, TYPE_FLOAT] and to >= 1 and to <= pages:
+				_page[tab] = int(to) - 1
+			else:
+				return {"ok": false, "error": "\"page\" must be next, prev or 1 to %d" % pages}
+			return _built()
+		"kind":
+			var kind = request.get("kind", null)
+			if kind == null:
+				var order := [""] + KINDS
+				kind = order[(order.find(_kind) + 1) % order.size()]
+			if typeof(kind) != TYPE_STRING or not (kind.is_empty() or kind in KINDS):
+				return {"ok": false, "error": "\"kind\" must be one of %s" % [KINDS]}
+			_kind = kind
+			_page["Files"] = 0
+			return _built()
+		"pick":
+			var index = request.get("index")
+			if typeof(index) not in [TYPE_INT, TYPE_FLOAT] or index < 0 or index >= _entries.size():
+				return {"ok": false, "error": "\"index\" must be an entry's index (extract_list shows them)"}
+			_picked = int(index)
+			var e: Dictionary = _entries[_picked]
+			_say("%s  (%s, %s)" % [e["n"].right(60), e["kind"], String.humanize_size(maxi(e["size"], 0))])
+			if e["kind"] == "sound":
+				return _play()
+			return _built()
+		"play":
+			return _play()
+		"texture":
+			return _texture()
+		"place":
+			return _place()
+		"extract":
+			var reply := _run_command({"kind": _kind})
+			if not reply.get("ok", false):
+				_say(reply.get("error", ""))
+			return reply
+		"stop":
+			_cancel = true
+			return {"ok": true}
+	return {"ok": false, "error": "\"act\" must be toggle, show, hide, open, page, kind, pick, play, texture, place, extract or stop"}
+
+
+func _play() -> Dictionary:
+	if _picked < 0 or _picked >= _entries.size() or _entries[_picked]["kind"] != "sound":
+		return {"ok": false, "error": "pick a sound first"}
+	var audio = _lib.module("audio") if _lib else null
+	if audio == null:
+		_say("Load audio.gd to play sounds.")
+		return {"ok": false, "error": "playing needs audio.gd"}
+	var stream := _stream(bytes(_entries[_picked]), _entries[_picked]["ext"])
+	if stream == null:
+		_say("That sound couldn't be read.")
+		return {"ok": false, "error": "%s isn't a sound Godot can play" % _entries[_picked]["n"]}
+	var id: int = audio.play(stream, {"bus": "effects"})
+	return {"ok": id != -1, "id": id}
+
+
+# The picked picture, as a PNG under downloads/extracted/, on the shape
+# picked with Inspect (textures.gd keeps it there with the world).
+func _texture() -> Dictionary:
+	if _picked < 0 or _picked >= _entries.size() or _entries[_picked]["kind"] != "image":
+		return {"ok": false, "error": "pick a picture first"}
+	if _lib == null or _lib.module("textures") == null or _lib.module("inspect") == null:
+		_say("Load textures.gd and inspect.gd to put pictures on shapes.")
+		return {"ok": false, "error": "texturing needs textures.gd and inspect.gd"}
+	var selected: String = _run({"cmd": "inspect_status"}).get("selected", "")
+	if selected.is_empty():
+		_say("Pick a shape with the Inspect tool first.")
+		return {"ok": false, "error": "no shape is picked (Inspect tool)"}
+	var image := _image(bytes(_entries[_picked]), _entries[_picked]["ext"])
+	if image == null:
+		_say("That picture couldn't be read.")
+		return {"ok": false, "error": "%s isn't a picture Godot can read" % _entries[_picked]["n"]}
+	var relative := "extracted/%s/%s.png" % [_safe_segment(_source), _key(_entries[_picked])]
+	DirAccess.make_dir_recursive_absolute((_home + "/downloads/" + relative).get_base_dir())
+	if image.save_png(_home + "/downloads/" + relative) != OK:
+		return {"ok": false, "error": "couldn't write downloads/" + relative}
+	var reply := _run({"cmd": "textures_apply", "names": [selected], "texture": relative})
+	_say("Put on %s." % selected if reply.get("ok", false) else "textures_apply: %s" % reply.get("error", "?"))
+	return reply
+
+
+# The picked model, copied out (with the files a .gltf points to) and placed
+# in front of you through assets.gd once the copy is done.
+func _place() -> Dictionary:
+	if _picked < 0 or _picked >= _entries.size() or _entries[_picked]["kind"] != "model":
+		return {"ok": false, "error": "pick a model first"}
+	var e: Dictionary = _entries[_picked]
+	if not e["ext"] in ["glb", "gltf", "fbx"]:
+		_say("Only glb, gltf and fbx models can be placed.")
+		return {"ok": false, "error": "%s can't be placed (glb, gltf and fbx can)" % e["n"]}
+	if _lib == null or _lib.module("assets") == null:
+		_say("Load assets.gd to place models.")
+		return {"ok": false, "error": "placing needs assets.gd"}
+	var chosen := [_picked]
+	if e["ext"] == "gltf":
+		chosen.append_array(_gltf_files(e))
+	var problem := _start("extract", _extract_job.bind(_entries.duplicate(true), chosen, _out_folder()))
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	_place_after = _safe_segment(_source) + "/" + _safe_path(e["n"], e["ext"])
+	var pending := SlopitectPending.new()
+	_job_pending = pending
+	return {"ok": true, "wait": pending}
+
+
+# The entries a .gltf points to (its buffers and pictures), by their uris.
+func _gltf_files(gltf: Dictionary) -> Array:
+	var data = JSON.parse_string(bytes(gltf).get_string_from_utf8())
+	var out := []
+	if typeof(data) != TYPE_DICTIONARY:
+		return out
+	var folder: String = gltf["n"].get_base_dir()
+	for list in ["buffers", "images"]:
+		for item in data.get(list, []) if typeof(data.get(list)) == TYPE_ARRAY else []:
+			var uri = item.get("uri", "") if typeof(item) == TYPE_DICTIONARY else ""
+			if typeof(uri) != TYPE_STRING or uri.is_empty() or uri.begins_with("data:"):
+				continue
+			var wanted: String = (folder + "/" + uri.uri_decode()).simplify_path() if not folder.is_empty() else uri.uri_decode().simplify_path()
+			for i in _entries.size():
+				if _entries[i]["n"] == wanted:
+					out.append(i)
+					break
+	return out
+
+
+func _place_now(file: String) -> Dictionary:
+	var at := Vector3(0, 0, -1.5)
+	var camera := ctx.get("camera") as Node3D
+	if camera:
+		var forward := -camera.global_transform.basis.z
+		forward.y = 0.0
+		at = camera.global_position + (forward.normalized() if forward.length() > 0.01 else Vector3.FORWARD) * 1.5
+		at.y = maxf(0.0, camera.global_position.y - 0.6)
+	var reply := _run({"cmd": "assets_place", "file": file, "position": [at.x, at.y, at.z]})
+	_say("Placed %s." % reply["placed"]["name"] if reply.get("ok", false) else "assets_place: %s" % reply.get("error", "?"))
+	return reply
+
+
+# --- Jobs on the worker thread ----------------------------------------------------------------
+
+func _start_open(source: String) -> String:
+	if _home.is_empty():
+		return _waiting()["error"]
+	if source.is_empty() or "/" in source or "\\" in source or source.begins_with(".") or source.length() > 200:
+		return "\"%s\" isn't a source in extract/in/ (extract_sources lists them)" % source
+	var path := _home + "/extract/in/" + source
+	if not FileAccess.file_exists(path) and not DirAccess.dir_exists_absolute(path):
+		return "there's no %s in extract/in/" % source
+	_clear_tmp()
+	return _start("open", _open_job.bind(path, source, settings["carve"]))
+
+
+func _start(job: String, work: Callable) -> String:
+	if _task != -1 and _job == "thumbs" and job != "thumbs":
+		_cancel = true  # thumbnails give way; the missing ones are asked for again
+		WorkerThreadPool.wait_for_task_completion(_task)
+		_task = -1
+	if _task != -1:
+		return "the extractor is busy (%s); extract_do stop stops it" % _job
+	_cancel = false
+	_job = job
+	_serial += 1
+	var serial := _serial
+	if job != "thumbs":
+		_status = job.capitalize() + "..."
+	_task = WorkerThreadPool.add_task(func(): _job_finished.call_deferred(serial, work.call()), false, "slopitect extractor")
+	return ""
+
+
+func _job_finished(serial: int, result: Dictionary) -> void:
+	if serial != _serial:
+		return  # a job that was stopped for another
+	if _task != -1:
+		WorkerThreadPool.wait_for_task_completion(_task)
+	_task = -1
+	var job := _job
+	_job = ""
+	var reply := {"ok": true}
+	match job:
+		"open":
+			_source = result["source"]
+			_entries = result["entries"]
+			_open_problems = result["problems"]
+			_picked = -1
+			_page["Files"] = 0
+			_say("%s: %d files%s" % [_source, _entries.size(), " (stopped early)" if _cancel else ""])
+			reply = {"ok": true, "source": _source, "count": _entries.size(), "kinds": _counts(), "problems": _open_problems.slice(0, 20)}
+			opened.emit(_source, _entries.size())
+		"extract":
+			_say("Copied %d files to extract/out/%s%s" % [result["count"], _safe_segment(_source), ", %d failed" % result["failed"] if result["failed"] else ""])
+			reply = {"ok": true, "count": result["count"], "failed": result["failed"], "folder": result["folder"], "problems": result["problems"].slice(0, 20)}
+			extracted.emit(_source, result["count"], result["folder"])
+			if not _place_after.is_empty():
+				var file := _place_after
+				_place_after = ""
+				reply = _place_now(file)
+		"thumbs":
+			var ui := _ui()
+			for path in result["failed"]:
+				_thumb_failed[path] = true
+			for path in result["made"]:
+				if ui and ui.has_method("reload_image"):
+					ui.call("reload_image", path)
+	var pending := _job_pending
+	_job_pending = null
+	if pending:
+		pending.finish(reply)
+	if job != "thumbs":
+		_build()
+	elif not _thumb_wanted.is_empty():
+		_queue_thumbs()
+
+
+# Lists everything in a source. Runs on the worker thread: touches nothing
+# but its own arguments and what it returns.
+func _open_job(path: String, source: String, carve: bool) -> Dictionary:
+	var state := {"entries": [], "problems": PackedStringArray(), "carve": carve, "tmp": 0}
+	if DirAccess.dir_exists_absolute(path):
+		_walk_folder(state, path, "", 0)
+	else:
+		_add_file(state, path, source, 0)
+	state["entries"].sort_custom(func(a, b): return a["n"] < b["n"])
+	return {"source": source, "entries": state["entries"], "problems": state["problems"]}
+
+
+func _walk_folder(state: Dictionary, path: String, shown: String, depth: int) -> void:
+	var dir := DirAccess.open(path)
+	if dir == null:
+		state["problems"].append("couldn't open the folder " + shown)
+		return
+	dir.include_hidden = false
+	for each in dir.get_directories():
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			return
+		_walk_folder(state, path + "/" + each, shown + each + "/", depth)
+	for each in dir.get_files():
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			return
+		_add_file(state, path + "/" + each, shown + each, depth)
+
+
+# A real file: listed, opened when it's an archive, searched when carving.
+func _add_file(state: Dictionary, path: String, shown: String, depth: int) -> void:
+	var size := 0
+	var head := PackedByteArray()
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file:
+		size = file.get_length()
+		head = file.get_buffer(mini(size, 512))
+		file.close()
+	var sniffed := _sniff(head, shown.get_extension().to_lower())
+	var entry := {"n": shown, "size": size, "kind": sniffed[0], "ext": sniffed[1], "how": "file", "path": path, "inner": "", "off": 0, "len": size}
+	_add_entry(state, entry, depth)
+
+
+func _add_entry(state: Dictionary, entry: Dictionary, depth: int) -> void:
+	if state["entries"].size() >= MAX_ENTRIES:
+		return
+	state["entries"].append(entry)
+	if entry["kind"] == "archive" and depth < MAX_DEPTH:
+		_open_archive(state, entry, depth + 1)
+	elif entry["kind"] == "other" and state["carve"]:
+		_carve(state, entry)
+
+
+func _open_archive(state: Dictionary, entry: Dictionary, depth: int) -> void:
+	var real := _real_file(state, entry)
+	if real.is_empty():
+		return
+	var prefix: String = entry["n"] + "!/"
+	match entry["ext"]:
+		"zip":
+			_list_zip(state, real, prefix, depth)
+		"tar":
+			_list_tar(state, real, prefix, depth)
+		"gz":
+			var packed := FileAccess.get_file_as_bytes(real)
+			var unpacked := packed.decompress_dynamic(MAX_GZIP_BYTES, FileAccess.COMPRESSION_GZIP)
+			if unpacked.is_empty():
+				state["problems"].append("%s isn't gzip Godot can unpack, or is over %s unpacked" % [entry["n"], String.humanize_size(MAX_GZIP_BYTES)])
+				return
+			var inner := _tmp_file(state, unpacked)
+			var name_inside: String = entry["n"].get_file().get_basename()
+			if entry["n"].get_extension().to_lower() == "tgz":
+				name_inside += ".tar"
+			var sniffed := _sniff(unpacked.slice(0, 512), name_inside.get_extension().to_lower())
+			_add_entry(state, {"n": prefix + name_inside, "size": unpacked.size(), "kind": sniffed[0], "ext": sniffed[1], "how": "file", "path": inner, "inner": "", "off": 0, "len": unpacked.size()}, depth)
+
+
+# An entry as a file of its own on disk (copied out to extract/tmp when it
+# sits inside an archive), or "" when it's too big or unreadable.
+func _real_file(state: Dictionary, entry: Dictionary) -> String:
+	if entry["how"] == "file":
+		return entry["path"]
+	if entry["size"] > MAX_INNER_BYTES:
+		state["problems"].append("%s is over %s, so it isn't opened" % [entry["n"], String.humanize_size(MAX_INNER_BYTES)])
+		return ""
+	var data := bytes(entry)
+	if data.is_empty():
+		state["problems"].append("couldn't read " + entry["n"])
+		return ""
+	return _tmp_file(state, data)
+
+
+func _tmp_file(state: Dictionary, data: PackedByteArray) -> String:
+	state["tmp"] += 1
+	var path := "%s/extract/tmp/%d_%d.bin" % [_home, Time.get_ticks_usec(), state["tmp"]]
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		return ""
+	file.store_buffer(data)
+	file.close()
+	return path
+
+
+# A zip's files with their sizes, from its central directory; ZIPReader's
+# list (no sizes) when that can't be read (zip64, damaged).
+func _list_zip(state: Dictionary, path: String, prefix: String, depth: int) -> void:
+	var zip := ZIPReader.new()
+	if zip.open(path) != OK:
+		state["problems"].append("%s isn't a zip Godot can open" % prefix.trim_suffix("!/"))
+		return
+	var sizes := _zip_sizes(path)
+	for inner in zip.get_files():
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			break
+		if inner.ends_with("/"):
+			continue
+		var ext := inner.get_extension().to_lower()
+		var size: int = sizes.get(inner, -1)
+		var sniffed: Array
+		if EXT_KIND.has(ext) and ext != "obb":
+			sniffed = [EXT_KIND[ext], _ext_family(ext)]
+		else:  # no name to go by: look at its first bytes
+			var data := zip.read_file(inner)
+			size = data.size()
+			sniffed = _sniff(data.slice(0, 512), ext)
+		_add_entry(state, {"n": prefix + inner, "size": size, "kind": sniffed[0], "ext": sniffed[1], "how": "zip", "path": path, "inner": inner, "off": 0, "len": size}, depth)
+	zip.close()
+
+
+func _zip_sizes(path: String) -> Dictionary:
+	var out := {}
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return out
+	var length := file.get_length()
+	var back := mini(length, 65557)
+	file.seek(length - back)
+	var tail := file.get_buffer(back)
+	var at := -1
+	for i in range(tail.size() - 22, -1, -1):
+		if tail[i] == 0x50 and tail[i + 1] == 0x4B and tail[i + 2] == 0x05 and tail[i + 3] == 0x06:
+			at = i
+			break
+	if at == -1:
+		return out
+	var count := tail.decode_u16(at + 10)
+	var cd_size := tail.decode_u32(at + 12)
+	var cd_at := tail.decode_u32(at + 16)
+	if cd_at + cd_size > length:
+		return out
+	file.seek(cd_at)
+	var cd := file.get_buffer(cd_size)
+	var p := 0
+	for _i in count:
+		if p + 46 > cd.size() or cd.decode_u32(p) != 0x02014B50:
+			break
+		var size := cd.decode_u32(p + 24)
+		var name_len := cd.decode_u16(p + 28)
+		var extra_len := cd.decode_u16(p + 30)
+		var comment_len := cd.decode_u16(p + 32)
+		out[cd.slice(p + 46, p + 46 + name_len).get_string_from_utf8()] = size
+		p += 46 + name_len + extra_len + comment_len
+	return out
+
+
+func _list_tar(state: Dictionary, path: String, prefix: String, depth: int) -> void:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return
+	var long_name := ""
+	while file.get_position() + 512 <= file.get_length():
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			break
+		var header := file.get_buffer(512)
+		if header.count(0) == 512:
+			break
+		var entry_name := _text(header.slice(0, 100))
+		var size := _octal(header.slice(124, 136))
+		var type := char(header[156]) if header[156] != 0 else "0"
+		var magic := header.slice(257, 262).get_string_from_ascii()
+		if magic == "ustar":
+			var pre := _text(header.slice(345, 500))
+			if not pre.is_empty():
+				entry_name = pre + "/" + entry_name
+		var data_at := file.get_position()
+		if type == "L":  # GNU long name: the next entry's name
+			long_name = file.get_buffer(size).get_string_from_utf8()
+		elif type in ["0", "7"]:
+			if not long_name.is_empty():
+				entry_name = long_name
+			long_name = ""
+			var head := file.get_buffer(mini(size, 512))
+			var sniffed := _sniff(head, entry_name.get_extension().to_lower())
+			_add_entry(state, {"n": prefix + entry_name, "size": size, "kind": sniffed[0], "ext": sniffed[1], "how": "range", "path": path, "inner": "", "off": data_at, "len": size}, depth)
+		file.seek(data_at + ((size + 511) / 512) * 512)
+
+
+# A NUL-ended name field as text.
+func _text(field: PackedByteArray) -> String:
+	var end := field.find(0)
+	return (field if end == -1 else field.slice(0, end)).get_string_from_utf8()
+
+
+func _octal(field: PackedByteArray) -> int:
+	var out := 0
+	for b in field:
+		if b >= 0x30 and b <= 0x37:
+			out = out * 8 + (b - 0x30)
+		elif out > 0 or (b != 0x20 and b != 0):
+			break
+	return out
+
+
+# What a file is, from its first bytes (its name when they don't say):
+# [kind, family] where family is the loader to use (png, jpg, zip, ogg...).
+func _sniff(head: PackedByteArray, ext: String) -> Array:
+	var n := head.size()
+	if n >= 8 and head[0] == 0x89 and head[1] == 0x50 and head[2] == 0x4E and head[3] == 0x47:
+		return ["image", "png"]
+	if n >= 3 and head[0] == 0xFF and head[1] == 0xD8 and head[2] == 0xFF:
+		return ["image", "jpg"]
+	if n >= 12 and _ascii(head, 0, 4) == "RIFF":
+		match _ascii(head, 8, 4):
+			"WEBP":
+				return ["image", "webp"]
+			"WAVE":
+				return ["sound", "wav"]
+	if n >= 4 and _ascii(head, 0, 4) == "DDS ":
+		return ["image", "dds"]
+	if n >= 4 and head[0] == 0xAB and _ascii(head, 1, 3) == "KTX":
+		return ["image", "ktx"]
+	if n >= 4 and _ascii(head, 0, 4) == "OggS":
+		# Vorbis plays; another codec in Ogg (Opus) is listed as other
+		return ["sound", "ogg"] if head.slice(0, mini(n, 64)).get_string_from_ascii().contains("vorbis") else ["other", "ogg"]
+	if n >= 3 and (_ascii(head, 0, 3) == "ID3" or (ext == "mp3" and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)):
+		return ["sound", "mp3"]
+	if n >= 4 and _ascii(head, 0, 4) == "glTF":
+		return ["model", "glb"]
+	if n >= 18 and _ascii(head, 0, 18) == "Kaydara FBX Binary":
+		return ["model", "fbx"]
+	if n >= 4 and head[0] == 0x50 and head[1] == 0x4B and (head[2] == 0x03 or head[2] == 0x05) and (head[3] == 0x04 or head[3] == 0x06):
+		return ["archive", "zip"]
+	if n >= 2 and head[0] == 0x1F and head[1] == 0x8B:
+		return ["archive", "gz"]
+	if n >= 262 and _ascii(head, 257, 5) == "ustar":
+		return ["archive", "tar"]
+	if n >= 2 and head[0] == 0x42 and head[1] == 0x4D and ext == "bmp":
+		return ["image", "bmp"]
+	if EXT_KIND.has(ext) and not EXT_KIND[ext] in ["archive"]:
+		return [EXT_KIND[ext], _ext_family(ext)]
+	return ["other", ext]
+
+
+func _ext_family(ext: String) -> String:
+	match ext:
+		"jpeg":
+			return "jpg"
+		"ktx2":
+			return "ktx"
+		"apk", "jar", "obb", "pk3", "aab":
+			return "zip"
+		"tgz":
+			return "gz"
+	return ext
+
+
+func _ascii(data: PackedByteArray, from: int, count: int) -> String:
+	if from + count > data.size():
+		return ""
+	return data.slice(from, from + count).get_string_from_ascii()
+
+
+# --- Carving: pictures and sounds hidden inside files it doesn't know -----------------------------
+
+func _carve(state: Dictionary, entry: Dictionary) -> void:
+	if entry["size"] < 64 or entry["size"] > MAX_CARVE_FILE:
+		return
+	var real := _real_file(state, entry)
+	if real.is_empty():
+		return
+	var file := FileAccess.open(real, FileAccess.READ)
+	if file == null:
+		return
+	var base := 0 if entry["how"] != "range" or real != entry["path"] else int(entry["off"])
+	var length: int = entry["len"] if entry["how"] == "range" and real == entry["path"] else file.get_length()
+	var found := 0
+	var at := 0
+	while at < length and not _cancel and found < MAX_CARVED:
+		file.seek(base + at)
+		var chunk := file.get_buffer(mini(CARVE_CHUNK + 16, length - at))
+		var limit := mini(chunk.size(), CARVE_CHUNK)
+		var next := at + limit
+		var skip_to := at
+		for off in _signatures(chunk, limit):
+			var where: int = at + off
+			if where < skip_to:
+				continue  # inside the last thing found
+			var hit := _carved_size(file, chunk, off, base + where, base + length)
+			if hit[1] <= 0:
+				continue
+			found += 1
+			var family: String = hit[0]
+			state["entries"].append({"n": "%s#%06x.%s" % [entry["n"], where, family], "size": hit[1], "kind": "sound" if family in ["wav", "ogg"] else "image",
+				"ext": family, "how": "range", "path": real, "inner": "", "off": base + where, "len": hit[1]})
+			if found >= MAX_CARVED:
+				break
+			skip_to = where + hit[1]
+			if skip_to > next:
+				next = skip_to  # it runs past this chunk: go on after it
+				break
+		at = maxi(next, at + 1)
+
+
+# Where in chunk[0, limit) a picture or sound might start, in order: found
+# with the engine's own text search on the chunk as hex (quick even for
+# hundreds of MB), only at whole bytes.
+func _signatures(chunk: PackedByteArray, limit: int) -> Array:
+	var hex := chunk.hex_encode()
+	var out := []
+	for mark in ["89504e470d0a1a0a", "ffd8ff", "52494646", "4f676753"]:
+		var from := 0
+		while true:
+			var i := hex.find(mark, from)
+			if i == -1 or i / 2 >= limit:
+				break
+			if i % 2 == 0:
+				out.append(i / 2)
+			from = i + 1
+	out.sort()
+	return out
+
+
+# [family, size] of what starts at chunk[off] (size 0 when nothing does).
+func _carved_size(file: FileAccess, chunk: PackedByteArray, off: int, from: int, end: int) -> Array:
+	match chunk[off]:
+		0x89:
+			return ["png", _png_size(file, from, end)]
+		0xFF:
+			return ["jpg", _jpg_size(file, from, end)]
+		0x52:
+			var riff_type := _ascii(chunk, off + 8, 4)
+			if not riff_type in ["WAVE", "WEBP"] or off + 8 > chunk.size():
+				return ["", 0]
+			var riff := chunk.decode_u32(off + 4) + 8
+			return ["wav" if riff_type == "WAVE" else "webp", riff if from + riff <= end else 0]
+		0x4F:
+			return ["ogg", _ogg_size(file, from, end)]
+	return ["", 0]
+
+
+# A PNG's length, walking its chunks to IEND; 0 when it isn't one.
+func _png_size(file: FileAccess, from: int, end: int) -> int:
+	var p := from + 8
+	while p + 12 <= end:
+		file.seek(p)
+		var header := file.get_buffer(8)
+		var length := (header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3]
+		var type := header.slice(4, 8).get_string_from_ascii()
+		if length < 0 or length > end - p:
+			return 0
+		p += 12 + length
+		if type == "IEND":
+			return p - from
+		if type.length() != 4:
+			return 0
+	return 0
+
+
+# A JPEG's length: its segments, then the coded data to the end marker.
+func _jpg_size(file: FileAccess, from: int, end: int) -> int:
+	var p := from + 2
+	while p + 4 <= end:
+		file.seek(p)
+		var marker := file.get_buffer(4)
+		if marker[0] != 0xFF:
+			return 0
+		var kind := marker[1]
+		if kind == 0xD9:
+			return p + 2 - from
+		if kind >= 0xD0 and kind <= 0xD7 or kind == 0x01:
+			p += 2
+			continue
+		var length := (marker[2] << 8) | marker[3]
+		if length < 2:
+			return 0
+		p += 2 + length
+		if kind == 0xDA:  # start of scan: coded data runs to the next real marker
+			while p < end:
+				file.seek(p)
+				var data := file.get_buffer(mini(65536, end - p))
+				var k := data.find(0xFF)
+				while k != -1 and k < data.size() - 1:
+					var after := data[k + 1]
+					if after != 0x00 and not (after >= 0xD0 and after <= 0xD7):
+						break
+					k = data.find(0xFF, k + 1)
+				if k != -1 and k < data.size() - 1:
+					p += k
+					break
+				p += maxi(1, data.size() - 1)
+	return 0
+
+
+# An Ogg stream's length: its pages, to the one marked last; 0 when it
+# isn't a Vorbis stream that starts here.
+func _ogg_size(file: FileAccess, from: int, end: int) -> int:
+	var p := from
+	var first := true
+	while p + 27 <= end:
+		file.seek(p)
+		var header := file.get_buffer(27)
+		if header.slice(0, 4).get_string_from_ascii() != "OggS":
+			return 0
+		var flags := header[5]
+		if first and (flags & 0x02) == 0:
+			return 0  # not the start of a stream
+		var segments := header[26]
+		var table := file.get_buffer(segments)
+		var body := 0
+		for s in table:
+			body += s
+		if first:
+			var packet := file.get_buffer(mini(body, 8))
+			if packet.slice(1, 7).get_string_from_ascii() != "vorbis":
+				return 0
+		first = false
+		p += 27 + segments + body
+		if p > end:
+			return 0
+		if flags & 0x04:
+			return p - from
+	return 0
+
+
+func _extract_job(all: Array, chosen: Array, folder: String) -> Dictionary:
+	var count := 0
+	var failed := 0
+	var problems := PackedStringArray()
+	for i in chosen:
+		if _cancel:
+			problems.append("stopped")
+			break
+		var e: Dictionary = all[i]
+		var path := folder + "/" + _safe_path(e["n"], e["ext"])
+		var data := bytes(e)
+		if data.is_empty() and e["size"] != 0:
+			failed += 1
+			problems.append("couldn't read " + e["n"])
+			continue
+		DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+		var out := FileAccess.open(path, FileAccess.WRITE)
+		if out == null:
+			failed += 1
+			problems.append("couldn't write " + path)
+			continue
+		out.store_buffer(data)
+		out.close()
+		count += 1
+	return {"count": count, "failed": failed, "folder": folder, "problems": problems}
+
+
+func _thumbs_job(work: Array) -> Dictionary:
+	var made := []
+	var failed := []
+	for item in work:
+		if _cancel:
+			break
+		var image := _image(bytes(item["entry"]), item["entry"]["ext"])
+		if image == null:
+			failed.append(item["path"])
+			continue
+		var longest := maxi(image.get_width(), image.get_height())
+		if longest > THUMB_PX:
+			image.resize(maxi(1, image.get_width() * THUMB_PX / longest), maxi(1, image.get_height() * THUMB_PX / longest), Image.INTERPOLATE_BILINEAR)
+		if image.save_png(item["path"]) == OK:
+			made.append(item["path"])
+		else:
+			failed.append(item["path"])
+	return {"made": made, "failed": failed}
+
+
+# --- Reading pictures and sounds --------------------------------------------------------------
+
+func _image(data: PackedByteArray, family: String) -> Image:
+	if data.is_empty():
+		return null
+	var sniffed := _sniff(data.slice(0, 512), family)
+	if sniffed[0] == "image":
+		family = sniffed[1]  # its bytes say better than its name
+	var image := Image.new()
+	var loaded := ERR_FILE_UNRECOGNIZED
+	match family:
+		"png":
+			loaded = image.load_png_from_buffer(data)
+		"jpg":
+			loaded = image.load_jpg_from_buffer(data)
+		"webp":
+			loaded = image.load_webp_from_buffer(data)
+		"bmp":
+			loaded = image.load_bmp_from_buffer(data)
+		"tga":
+			loaded = image.load_tga_from_buffer(data)
+		"dds":
+			loaded = image.load_dds_from_buffer(data)
+		"ktx":
+			loaded = image.load_ktx_from_buffer(data)
+	if loaded != OK or image.is_empty():
+		return null
+	if image.is_compressed() and image.decompress() != OK:
+		return null
+	return image
+
+
+func _stream(data: PackedByteArray, family: String) -> AudioStream:
+	if data.is_empty():
+		return null
+	match family:
+		"ogg":
+			return AudioStreamOggVorbis.load_from_buffer(data)
+		"wav":
+			return AudioStreamWAV.load_from_buffer(data)
+		"mp3":
+			var mp3 := AudioStreamMP3.new()
+			mp3.data = data
+			return mp3
+	return null
+
+
+# --- Names on disk -----------------------------------------------------------------------------
+
+func _out_folder() -> String:
+	return _home + "/extract/out/" + _safe_segment(_source)
+
+
+# A name from inside a source as a path under its out folder: never above
+# it ("..", "/" at the start, drive letters), only plain characters, and an
+# archive's insides in NAME.d/.
+func _safe_path(shown: String, family: String) -> String:
+	var parts := PackedStringArray()
+	var pieces := shown.replace("\\", "/").split("!/")
+	for p in pieces.size():
+		var segments := Array(pieces[p].split("/", false)).filter(func(x): return x != "." and x != "..")
+		for k in segments.size():
+			var last_of_archive: bool = p < pieces.size() - 1 and k == segments.size() - 1
+			parts.append(_safe_segment(segments[k]) + (".d" if last_of_archive else ""))
+	if parts.is_empty():
+		parts.append("file")
+	while parts.size() > 12:
+		parts.remove_at(0)
+	var last := parts[parts.size() - 1]
+	if last.get_extension().is_empty() and not family.is_empty() and _ascii_name(family):
+		parts[parts.size() - 1] = last + "." + family
+	return "/".join(parts)
+
+
+func _safe_segment(segment: String) -> String:
+	var out := ""
+	for c in segment:
+		out += c if (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c in "._- #" else "_"
+	out = out.strip_edges().left(MAX_SEGMENT)
+	while out.begins_with("."):
+		out = "_" + out.substr(1)
+	return out if not out.is_empty() else "_"
+
+
+func _ascii_name(text: String) -> bool:
+	return _safe_segment(text) == text and text.length() <= 8
+
+
+func _key(entry: Dictionary) -> String:
+	return (_source + "|" + entry["n"]).md5_text()
+
+
+func _clear_tmp() -> void:
+	var dir := DirAccess.open(_home + "/extract/tmp")
+	if dir == null:
+		return
+	for each in dir.get_files():
+		dir.remove(each)
+
+
+# --- The window -----------------------------------------------------------------------------
+
+func _run(request: Dictionary) -> Dictionary:
+	return ctx["server"].run(request)
+
+
+func _ui() -> SlopitectModule:
+	return _lib.module("vrui") if _lib else null
+
+
+func _panel() -> Dictionary:
+	return _run({"cmd": "ui_get", "id_panel": PANEL}).get("panel", {}) if _ui() else {}
+
+
+func _say(text: String) -> void:
+	_status = text
+	var ui := _ui()
+	if ui != null and ui.has_method("set_text"):
+		ui.call("set_text", PANEL, "status", text)
+
+
+func _on_page(id_panel: String, page: String) -> void:
+	if id_panel == PANEL and page != _shown_page:
+		_shown_page = page
+		_build()
+
+
+func _show() -> Dictionary:
+	var problem := _build("Files" if not _source.is_empty() else "Sources")
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	return _run({"cmd": "ui_show", "id_panel": PANEL, "visible": true})
+
+
+func _built(tab := "") -> Dictionary:
+	var problem := _build(tab)
+	return {"ok": true} if problem.is_empty() else {"ok": false, "error": problem}
+
+
+func _filtered(kind: String, match_text := "") -> Array:
+	var out := []
+	var low := match_text.to_lower()
+	for i in _entries.size():
+		var e: Dictionary = _entries[i]
+		if (kind.is_empty() or e["kind"] == kind) and (low.is_empty() or e["n"].to_lower().contains(low)):
+			out.append(i)
+	return out
+
+
+func _counts() -> Dictionary:
+	var out := {}
+	for e in _entries:
+		out[e["kind"]] = out.get(e["kind"], 0) + 1
+	return out
+
+
+func _page_count(tab: String) -> int:
+	var count := sources().size() if tab == "Sources" else _filtered(_kind).size()
+	return maxi(1, ceili(count / float(PER_PAGE)))
+
+
+func _build(open_tab := "") -> String:
+	if _ui() == null:
+		return "the Extractor window needs vrui.gd"
+	if _home.is_empty():
+		return _waiting()["error"]
+	var panel := _panel()
+	if panel.is_empty() and open_tab.is_empty():
+		return ""  # not made yet: nothing to refresh
+	var tab: String = open_tab if not open_tab.is_empty() else panel.get("page", PAGES[0])
+	_shown_page = tab
+	var width := COLUMNS * TILE[0] + (COLUMNS - 1) * 0.01
+	var elements := _sources_elements(width) + _files_elements(width)
+	elements.append({"type": "text", "id": "status", "text": _status, "width": width, "font_size": 24, "color": "muted"})
+	var reply: Dictionary
+	if panel.is_empty():
+		reply = _run({"cmd": "ui_add", "id_panel": PANEL, "title": "Extractor", "place": "front", "chrome": true,
+			"pages": PAGES, "page": tab, "layout": "column", "elements": elements})
+	else:
+		var change := {"cmd": "ui_update", "id_panel": PANEL, "elements": elements}
+		if not open_tab.is_empty():
+			change["page"] = open_tab
+		reply = _run(change)
+	if not reply.get("ok", false):
+		return "the Extractor window could not be built: %s" % reply.get("error", "?")
+	return ""
+
+
+func _nav(tab: String, key: String, info: String) -> Array:
+	return [
+		{"type": "button", "id": key + "_prev", "label": "< Prev", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "page", "tab": tab, "page": "prev"}},
+		{"type": "text", "id": key + "_info", "text": info, "width": INFO_WIDTH, "font_size": 26, "align": "center", "color": "muted"},
+		{"type": "button", "id": key + "_next", "label": "Next >", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "page", "tab": tab, "page": "next"}},
+	]
+
+
+func _sources_elements(width: float) -> Array:
+	var all := sources()
+	_page["Sources"] = clampi(_page["Sources"], 0, _page_count("Sources") - 1)
+	var out := [{"type": "row", "id": "s_top", "page": "Sources", "children": _nav("Sources", "s", "Page %d of %d" % [_page["Sources"] + 1, _page_count("Sources")])}]
+	if all.is_empty():
+		out.append({"type": "text", "id": "s_empty", "page": "Sources", "width": width, "font_size": 26, "color": "muted",
+			"text": "Put an APK, zip or folder in Slopitect/extract/in/ (adb push from the PC), then reopen this window."})
+		return out
+	var tiles := []
+	for i in range(_page["Sources"] * PER_PAGE, mini(all.size(), (_page["Sources"] + 1) * PER_PAGE)):
+		var s: Dictionary = all[i]
+		var tile := {"type": "button", "id": "s_i%d" % (i % PER_PAGE), "size": TILE,
+			"label": ("[%s]" % s["name"] if s["folder"] else s["name"]).left(40),
+			"action": {"cmd": "extract_do", "act": "open", "source": s["name"]}}
+		if s["name"] == _source:
+			tile["color"] = "ok"
+		tiles.append(tile)
+	out.append({"type": "grid", "id": "s_grid", "page": "Sources", "columns": COLUMNS, "children": tiles})
+	return out
+
+
+func _files_elements(width: float) -> Array:
+	if _source.is_empty():
+		return [{"type": "text", "id": "f_none", "page": "Files", "width": width, "font_size": 26, "color": "muted", "text": "Open a source from the Sources tab."}]
+	var shown := _filtered(_kind)
+	_page["Files"] = clampi(_page["Files"], 0, _page_count("Files") - 1)
+	var top := _nav("Files", "f", "%d of %d" % [_page["Files"] + 1, _page_count("Files")])
+	top.append({"type": "button", "id": "f_kind", "label": KIND_LABELS[_kind], "size": NAV_BUTTON, "color": "accent", "action": {"cmd": "extract_do", "act": "kind"}})
+	var tiles := []
+	var thumbs := false
+	for i in range(_page["Files"] * PER_PAGE, mini(shown.size(), (_page["Files"] + 1) * PER_PAGE)):
+		var index: int = shown[i]
+		var e: Dictionary = _entries[index]
+		var tile := {"type": "button", "id": "f_i%d" % (i % PER_PAGE), "size": TILE, "label": e["n"].get_file().left(40),
+			"action": {"cmd": "extract_do", "act": "pick", "index": index}}
+		if e["kind"] == "image" and settings["thumbnails"]:
+			var thumb := "%s/extract/thumbs/%s.png" % [_home, _key(e)]
+			tile["image"] = thumb
+			if not FileAccess.file_exists(thumb) and not _thumb_failed.has(thumb):
+				_thumb_wanted[index] = true
+				thumbs = true
+		if index == _picked:
+			tile["color"] = "ok"
+		tiles.append(tile)
+	var actions := [{"type": "button", "id": "f_extract", "label": "Extract " + KIND_LABELS[_kind].to_lower(), "size": [0.16, 0.05], "action": {"cmd": "extract_do", "act": "extract"}}]
+	if _picked >= 0 and _picked < _entries.size():
+		match _entries[_picked]["kind"]:
+			"sound":
+				actions.append({"type": "button", "id": "f_play", "label": "Play", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "play"}})
+			"image":
+				actions.append({"type": "button", "id": "f_texture", "label": "On shape", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "texture"}})
+			"model":
+				if _entries[_picked]["ext"] in ["glb", "gltf", "fbx"]:
+					actions.append({"type": "button", "id": "f_place", "label": "Place", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "place"}})
+	if _task != -1:
+		actions.append({"type": "button", "id": "f_stop", "label": "Stop", "size": NAV_BUTTON, "color": "danger", "action": {"cmd": "extract_do", "act": "stop"}})
+	var out := [{"type": "row", "id": "f_top", "page": "Files", "children": top}]
+	if tiles.is_empty():
+		out.append({"type": "text", "id": "f_empty", "page": "Files", "width": width, "font_size": 26, "color": "muted", "text": "Nothing of this kind in %s." % _source})
+	else:
+		out.append({"type": "grid", "id": "f_grid", "page": "Files", "columns": COLUMNS, "children": tiles})
+	out.append({"type": "row", "id": "f_actions", "page": "Files", "children": actions})
+	if thumbs:
+		_queue_thumbs.call_deferred()
+	return out
+
+
+func _queue_thumbs() -> void:
+	if _task != -1 or _thumb_wanted.is_empty():
+		return
+	var work := []
+	for index in _thumb_wanted:
+		if index < _entries.size():
+			work.append({"entry": _entries[index], "path": "%s/extract/thumbs/%s.png" % [_home, _key(_entries[index])]})
+	_thumb_wanted.clear()
+	_start("thumbs", _thumbs_job.bind(work))
+
+
+# --- Settings ----------------------------------------------------------------------------------
+
+func _load_settings() -> void:
+	var saved = _lib.read_json(SETTINGS_PATH)
+	if typeof(saved) != TYPE_DICTIONARY:
+		return
+	for key in DEFAULTS:
+		if typeof(saved.get(key)) == TYPE_BOOL:
+			settings[key] = saved[key]
+
+
+func _save_settings() -> void:
+	if _lib:
+		var problem: String = _lib.write_json(SETTINGS_PATH, settings, "\t")
+		if not problem.is_empty():
+			push_error("Slopitect extractor: " + problem)
+		_lib.touch(self)

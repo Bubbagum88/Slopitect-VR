@@ -12,6 +12,8 @@ extends SlopitectModule
 # - each file must be the size Poly Haven lists and match its MD5, and an
 #   asset over MAX_ASSET_BYTES isn't downloaded at all;
 # - files are written only under the Slopitect folder's assets/polyhaven/.
+# It also places models the extractor copied out (assets_place with file, a
+# .glb/.gltf/.fbx under extract/out/); those are read, never downloaded.
 #
 # Downloaded models stay on the headset (assets/polyhaven/ID/RES/) with a
 # credits.json of who made them. Placed models aren't saved yet: they're
@@ -57,7 +59,7 @@ func setup() -> String:
 	register("assets_get", _get_model, "download a model: id, optional resolution (%s, default 1k); runs in the background, assets_status shows it" % ", ".join(RESOLUTIONS))
 	register("assets_status", _status, "the download in progress, the queue, the last error, recent events")
 	register("assets_downloaded", _downloaded, "the models on the headset, with their resolutions and credits")
-	register("assets_place", _place, "place a downloaded model: id, optional resolution, name, position, rotation (degrees), scale")
+	register("assets_place", _place, "place a downloaded model: id, optional resolution, name, position, rotation (degrees), scale; or file (a .glb/.gltf/.fbx the extractor copied out, path under extract/out/) in place of id")
 	register("assets_move", _move, "move a placed model: name, and any of position, rotation, scale")
 	register("assets_remove", _remove, "take a placed model out of the world (its files stay): name")
 	register("assets_placed", _placed_list, "the placed models: name, id, position, rotation, scale")
@@ -388,6 +390,11 @@ func _gltf_path(id: String, res: String) -> String:
 func _place(request: Dictionary) -> Dictionary:
 	if _home.is_empty():
 		return _waiting()
+	var file = request.get("file", "")
+	if typeof(file) != TYPE_STRING:
+		return {"ok": false, "error": "\"file\" must be a path under extract/out/"}
+	if not file.is_empty():
+		return _place_file(request, file)
 	var id = request.get("id")
 	if not _good_id(id):
 		return {"ok": false, "error": "\"id\" must be a downloaded model's id (assets_downloaded lists them)"}
@@ -397,19 +404,36 @@ func _place(request: Dictionary) -> Dictionary:
 	var path := _gltf_path(id, res)
 	if not FileAccess.file_exists(path):
 		return {"ok": false, "error": "%s isn't downloaded at %s (assets_get downloads it)" % [id, res]}
+	return _place_path(request, path, id, {"id": id, "res": res})
+
+
+# A model the extractor copied out (extract/out/...): glb, gltf or fbx.
+func _place_file(request: Dictionary, file: String) -> Dictionary:
+	if ".." in file or file.begins_with("/") or "\\" in file or file.length() > 400 or not file.get_extension().to_lower() in ["glb", "gltf", "fbx"]:
+		return {"ok": false, "error": "\"file\" must be a .glb, .gltf or .fbx path under extract/out/ (extract_status shows the folder)"}
+	var path: String = _lib.home() + "/extract/out/" + file
+	if not FileAccess.file_exists(path):
+		return {"ok": false, "error": "there's no extract/out/%s (extract_run copies it there)" % file}
+	var base := ""
+	for c in file.get_file().get_basename().left(40):
+		base += c if c == "_" or c == "-" or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") else "_"
+	return _place_path(request, path, base if not base.is_empty() else "model", {"id": "", "res": "", "file": file})
+
+
+func _place_path(request: Dictionary, path: String, base: String, record: Dictionary) -> Dictionary:
 	var node_name = request.get("name", "")
 	if typeof(node_name) != TYPE_STRING:
 		return {"ok": false, "error": "\"name\" must be text"}
 	if node_name.is_empty():
 		var n := 1
-		while _holder.has_node(NodePath("%s_%d" % [id, n])):
+		while _holder.has_node(NodePath("%s_%d" % [base, n])):
 			n += 1
-		node_name = "%s_%d" % [id, n]
+		node_name = "%s_%d" % [base, n]
 	elif node_name.validate_node_name() != node_name or _holder.has_node(NodePath(node_name)):
 		return {"ok": false, "error": "\"%s\" is taken or has . : @ / \" %% in it" % node_name}
 
-	var document := GLTFDocument.new()
-	var state := GLTFState.new()
+	var document: GLTFDocument = FBXDocument.new() if path.get_extension().to_lower() == "fbx" else GLTFDocument.new()
+	var state: GLTFState = FBXState.new() if path.get_extension().to_lower() == "fbx" else GLTFState.new()
 	var started := Time.get_ticks_msec()
 	var loaded := document.append_from_file(path, state)
 	if loaded != OK:
@@ -423,8 +447,9 @@ func _place(request: Dictionary) -> Dictionary:
 		scene.free()
 		return {"ok": false, "error": problem}
 	_holder.add_child(scene)
-	_placed[node_name] = {"id": id, "res": res}
-	_note("placed %s as %s (read in %d ms)" % [id, node_name, Time.get_ticks_msec() - started])
+	_placed[node_name] = record
+	var id: String = record["id"]
+	_note("placed %s as %s (read in %d ms)" % [record.get("file", id), node_name, Time.get_ticks_msec() - started])
 	placed.emit(node_name, id)
 	var placed := _describe(scene)
 	var again := _again(placed)
@@ -474,8 +499,11 @@ func _remove(request: Dictionary) -> Dictionary:
 
 # The assets_place that puts a placed model back as it is.
 func _again(placed: Dictionary) -> Dictionary:
-	return {"cmd": "assets_place", "id": placed["id"], "resolution": placed["resolution"], "name": placed["name"],
+	var out := {"cmd": "assets_place", "id": placed["id"], "resolution": placed["resolution"], "name": placed["name"],
 		"position": placed["position"], "rotation": placed["rotation"], "scale": placed["scale"]}
+	if placed.has("file"):
+		out["file"] = placed["file"]
+	return out
 
 
 func _undo(label: String, undo: Callable, redo: Callable) -> void:
@@ -506,8 +534,11 @@ func model_id(node_name: String) -> String:
 func _describe(node: Node3D) -> Dictionary:
 	var v := func(x: Vector3): return [snappedf(x.x, 0.001), snappedf(x.y, 0.001), snappedf(x.z, 0.001)]
 	var from: Dictionary = _placed.get(String(node.name), {})
-	return {"name": String(node.name), "id": from.get("id", "?"), "resolution": from.get("res", "?"),
+	var out := {"name": String(node.name), "id": from.get("id", "?"), "resolution": from.get("res", "?"),
 		"position": v.call(node.position), "rotation": v.call(node.rotation_degrees), "scale": v.call(node.scale)}
+	if from.has("file"):
+		out["file"] = from["file"]
+	return out
 
 
 # Checks every field before changing anything.
