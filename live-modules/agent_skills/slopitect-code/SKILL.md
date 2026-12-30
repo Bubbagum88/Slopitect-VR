@@ -91,7 +91,7 @@ The rules every module follows:
    `lib.thing(name)`, `lib.things()`, `lib.world_box(node)`, `lib.home()`
    (the Slopitect folder), `lib.read_json(path)`, `lib.write_json(path,
    data)`, `lib.module(name)`. A helper two modules need goes into lib.
-   Apps and games (holdout, beatsaber, gamecube) build their pieces under
+   Apps and games (holdout, beatsaber) build their pieces under
    their own node, so save never writes them. To put a piece in the
    object list (inspect_list, textures_apply, hide, grab) tag it:
    `node.set_meta("slopitect_app_thing", "APP_piece")` with a stable

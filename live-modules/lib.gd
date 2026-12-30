@@ -282,7 +282,7 @@ func is_model(node: Node) -> bool:
 
 # --- Apps' pieces ---------------------------------------------------------------------
 
-# Apps (holdout, beatsaber, gamecube, ...) build their pieces under their own
+# Apps (holdout, beatsaber, ...) build their pieces under their own
 # node, not World's, so save.gd never writes them: the app builds them again
 # each time. To be in the object list all the same (listed, picked with
 # inspect, textured, hidden, grabbed, grouped like any thing), an app puts

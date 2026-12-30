@@ -4,7 +4,6 @@ extends SlopitectModule
 # app. Run: tests/run.sh lib save projects tools inspect textures zz_app_things
 # With beatsaber (and its needs) loaded too, it checks the Rhythm stage's
 # pieces: lib vrui save projects tools inspect textures beatsaber zz_app_things
-# (add gamecube before zz_app_things for its TV)
 var _fails := 0
 var _passes := 0
 var _entered := []
@@ -172,26 +171,6 @@ func _go() -> void:
 		await get_tree().process_frame
 		await get_tree().process_frame
 		_check("Rhythm stage pieces leave with the stage", not _names(lib.things()).has("beatsaber_runway"))
-	# GameCube's TV, when it's loaded: made with a stand-in console (the real
-	# one needs the extension and the owner's own dump).
-	var cube = ctx["modules"].module("gamecube")
-	if cube:
-		var fake := GDScript.new()
-		fake.source_code = "extends RefCounted\nfunc width(): return 64\nfunc height(): return 48\n"
-		fake.reload()
-		cube.set("_console", fake.new())
-		cube.call("_make_tv")
-		await get_tree().process_frame
-		names = _names(lib.things())
-		_check("GameCube TV and case listed, the screen not", names.has("gamecube_tv") and names.has("gamecube_tv_case") and not names.has("screen"), names)
-		var tv_tex := await _r({"cmd": "textures_apply", "names": ["gamecube_tv_case"], "texture": "noise"})
-		_check("GameCube case takes a texture", tv_tex.get("ok", false), tv_tex)
-		cube.set("_console", null)
-		var tv = cube.get("_tv")
-		cube.set("_tv", null)
-		tv.free()
-		await get_tree().process_frame
-		_check("GameCube TV leaves the list when it goes", lib.thing("gamecube_tv") == null)
 	_finish()
 
 

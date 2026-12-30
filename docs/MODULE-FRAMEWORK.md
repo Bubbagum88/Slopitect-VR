@@ -161,7 +161,6 @@ seen on the headset yet.
 | aimsg | Batch 3b. Its size loads and saves through lib's JSON helpers, once lib is there (the defaults until then). PC (zz_aimsg, 7) |
 | perf | Batch 3b. `perf_load` finds the modules folder through `lib.home()` (says it needs lib otherwise); it still notes every frame time on purpose (perf_status looks back 10 s), now without copying the history every frame; perf_config (foveation, clocks, physics ticks). PC (zz_perf, 20) |
 | audio | New (2026-10-31), written to the rules: settings in its own `settings_info()`, saved through lib; nothing per frame unless a sound follows a node, zone checks on a timer only while there are zones; buses, effects and Master's volume put back on unload. PC (zz_audio, 57) |
-| gamecube | New, written to the rules. Needs the APK's gamecoob extension (native/gamecoob). PC (zz_gamecube, 16 without a dump; the intro checks need isaac's dump) |
 | edit | New, written to the rules (no settings, UI or processing; uses files.gd's commands). PC (zz_edit, 25) |
 | agent_tuning | Batch 3b. The extra skills folder comes from `lib.home()`; without lib only the shipped skills. PC (zz_agent_tuning, 4) |
 | worlds, agent_settings | Batch 3b. Already fit (no per-frame work, no copied helpers); tests only. PC (zz_worlds, 9; zz_agent_settings, 3) |
