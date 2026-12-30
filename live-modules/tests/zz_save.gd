@@ -64,6 +64,17 @@ func _go() -> void:
 	_check("the background write is on disk", typeof(world) == TYPE_DICTIONARY
 		and world.get("shapes", []).any(func(s): return s.get("name") == "zz_box" and is_equal_approx(float(s["position"][1]), 1.5)), world)
 	_check("and nothing half-written is left", not FileAccess.file_exists(file + ".writing"))
+	# The quick look: nothing changed, so no snapshot is taken at all; a
+	# colour change (not a move) is still seen.
+	var look: int = save.get("_last_look")
+	save.call("_autosave", true)
+	_check("an unchanged look skips the snapshot", int(save.get("_last_look")) == look and int(save.get("_task")) == -1)
+	await _r({"cmd": "color", "name": "zz_box", "color": "#ff0000"})
+	save.call("_autosave", true)
+	save.call("_finish_writing")
+	world = lib.read_json(file)
+	_check("a colour change is seen and saved", int(save.get("_last_look")) != look
+		and world.get("shapes", []).any(func(s): return s.get("name") == "zz_box" and str(s.get("color", "")).to_lower() == "ff0000"), world)
 	await _r({"cmd": "move", "name": "zz_box", "position": [0, 1, -2]})
 	save.call("_autosave", true)
 	saved = await _r({"cmd": "save_now"})  # waits for the background write, then writes itself

@@ -53,6 +53,7 @@ var _shift := false  # the next letter is a capital
 var _edit_id := 0  # the textEdit module the window was built with (0: none)
 var _collapsed := false  # the keys folded away: only the display line, Keys and Send
 var _built_collapsed := false
+var _chat_dirty := true  # the chat window was shown or changed since its keys were last taken off
 
 
 func setup() -> String:
@@ -95,10 +96,17 @@ func lib_ready(lib) -> void:
 		return
 	for sig in ["panel_shown", "panel_changed", "focus_changed"]:
 		lib.follow(self, "vrui", sig, _check_soon)
+	lib.follow(self, "vrui", "panel_shown", _chat_news)
+	lib.follow(self, "vrui", "panel_changed", _chat_news)
 	lib.follow(self, TERMINAL, "mode_changed", _check_soon)
 	lib.follow(self, "lib", "module_loaded", _check_soon)
 	lib.follow(self, "lib", "module_unloaded", _check_soon)
 	_check_soon()
+
+
+func _chat_news(id_panel: String, _on = null) -> void:
+	if id_panel == CHAT:
+		_chat_dirty = true
 
 
 # Once at the end of the frame, however many things changed.
@@ -122,7 +130,11 @@ func _check() -> void:
 		_edit_id = edit_id
 		_layout = layout
 		_build(layout, shown.has(PANEL))
-	if shown.has(CHAT):
+	# Only when the chat window is new or changed: taking keys off a window
+	# that has none still looks through all of it (about 0.2 ms on a PC),
+	# and this runs on every window event.
+	if shown.has(CHAT) and _chat_dirty:
+		_chat_dirty = false
 		_strip(CHAT)
 
 

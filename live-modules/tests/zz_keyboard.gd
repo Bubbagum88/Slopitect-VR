@@ -48,6 +48,10 @@ func _go() -> void:
 	_check("never polls", not kb.has_method("_process"))
 	_check("its window is built", (await _r({"cmd": "ui_get", "id_panel": "keyboard"})).get("ok"))
 	_check("chat window's keys taken off", not "shift" in await _ids("chat"))
+	await _r({"cmd": "ui_element_add", "id_panel": "chat", "element": {"type": "button", "id": "shift", "label": "S", "action": {"cmd": "list"}}})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_check("a key put back on the chat window is taken off again", not "shift" in await _ids("chat") and not kb.get("_chat_dirty"))
 	await _r({"cmd": "ui_show", "id_panel": "terminal", "visible": true})
 	await _frames(2)
 	var st := await _r({"cmd": "keyboard_status"})

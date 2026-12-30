@@ -51,6 +51,10 @@ var _world_folder := ""  # the save module's folder: a new one (another project)
 var _trigger_down := false
 var _scan_soon_pending := false
 var _lib: SlopitectModule
+var _built := {}  # id_panel -> the signature of what it was last built with
+var _windows_list: Array = []  # _windows() as last worked out
+var _windows_due := true  # a module came, went or changed its menu_info(): work _windows() out again
+var _waiting := {}  # a hidden tool menu's id_panel -> [title, elements]: built when it opens
 
 
 func setup() -> String:
@@ -74,10 +78,16 @@ func lib_ready(lib) -> void:
 	if lib == null:
 		return
 	for event in ["module_loaded", "module_unloaded", "info_changed"]:
+		lib.follow(self, "lib", event, _windows_news)
 		lib.follow(self, "lib", event, _scan_soon)
 	lib.follow(self, "vrui", "pressed", _scan_soon)
+	lib.follow(self, "vrui", "panel_shown", _on_shown)
 	lib.follow(self, "projects", "project_changed", _scan_soon)
 	_scan_soon()
+
+
+func _windows_news(_module_name: String) -> void:
+	_windows_due = true
 
 
 func _scan_soon(_a = null, _b = null) -> void:
@@ -90,6 +100,15 @@ func _scan_now() -> void:
 	_scan_soon_pending = false
 	if is_inside_tree():
 		_scan()
+
+
+# A tool menu whose buttons changed while it was hidden is built as it opens
+# (in the same frame, before it's drawn).
+func _on_shown(id_panel: String, on: bool) -> void:
+	if on and _waiting.has(id_panel):
+		var wanted: Array = _waiting[id_panel]
+		_waiting.erase(id_panel)
+		_put(id_panel, wanted[0], wanted[1], {})
 
 
 func _exit_tree() -> void:
@@ -300,7 +319,7 @@ func _scan() -> void:
 	_tools = found
 	# Built again on a new or reloaded ui module too.
 	var ui := _ui()
-	var signature := JSON.stringify([_active, infos, _undo_label(), _redo.size(), _windows(), ui.get_instance_id() if ui != null else 0])
+	var signature := str([_active, infos, _undo_label(), _redo.size(), _windows(), ui.get_instance_id() if ui != null else 0].hash())
 	if signature != _signature:
 		_signature = signature
 		_build_panel(infos)
@@ -410,7 +429,14 @@ func _build_panel(infos: Dictionary) -> void:
 	elements.append(_undo_row(""))
 	_put(PANEL, "Tools", elements, {"toggle": "right_b", "menu": "Tools"})
 
-	# Each tool's own menu; the menus of tools that went are taken away.
+	# Each tool's own menu; the menus of tools that went are taken away. A
+	# menu that's hidden (nearly always: every change to the world changes
+	# its Undo button) waits until it opens, so a change costs no rebuilds
+	# of windows nobody is looking at (about 1.5 ms each on a PC).
+	var panels: Array = ctx["server"].run({"cmd": "ui_list"}).get("panels", [])
+	var shown := {}
+	for panel in panels:
+		shown[str(panel.get("id_panel", ""))] = panel.get("visible", false)
 	var wanted := {}
 	for id in ids:
 		wanted[_tool_panel(id)] = true
@@ -426,11 +452,21 @@ func _build_panel(infos: Dictionary) -> void:
 			_undo_row("u"),
 			_button("put_away", "Put it away" if id == _active else "Choose it", {"cmd": "tools_select", "tool": "" if id == _active else id}),
 		]
-		_put(_tool_panel(id), str(infos[id].get("label", id)).left(60), tool_elements, {})
-	for panel in ctx["server"].run({"cmd": "ui_list"}).get("panels", []):
+		var id_panel := _tool_panel(id)
+		var title := str(infos[id].get("label", id)).left(60)
+		if shown.get(id_panel, false) or not shown.has(id_panel):
+			_waiting.erase(id_panel)
+			_put(id_panel, title, tool_elements, {})  # open, or not made yet (a Tools button opens it)
+		elif _built.get(id_panel) != _signature_of(title, tool_elements, {}):
+			_waiting[id_panel] = [title, tool_elements]
+		else:
+			_waiting.erase(id_panel)
+	for panel in panels:
 		var id_panel := str(panel.get("id_panel", ""))
 		if id_panel.begins_with(TOOL_PANEL_PREFIX) and not wanted.has(id_panel):
 			ctx["server"].run({"cmd": "ui_remove", "id_panel": id_panel})
+			_built.erase(id_panel)
+			_waiting.erase(id_panel)
 
 
 func _tool_panel(id: String) -> String:
@@ -454,8 +490,19 @@ func _undo_row(prefix: String) -> Dictionary:
 
 
 # The windows that are tools: menu_info() with "tools": true. A window opens
-# in this menu's place, with a back arrow; a command runs.
+# in this menu's place, with a back arrow; a command runs. Asking every
+# module's menu_info() is most of a scan, and a scan follows every button
+# press, so with lib it's asked again only when a module comes, goes or
+# changes its info.
 func _windows() -> Array:
+	if _lib and not _windows_due:
+		return _windows_list
+	_windows_due = false
+	_windows_list = _windows_now()
+	return _windows_list
+
+
+func _windows_now() -> Array:
 	var out := []
 	var infos := []
 	for child in ctx["modules"].get_children():
@@ -473,15 +520,31 @@ func _windows() -> Array:
 	return out
 
 
-# Adds the panel the first time, then changes only its elements. A panel
-# from before the menus (laid out by "at") is made again as a column.
+func _signature_of(title: String, elements: Array, extra: Dictionary) -> int:
+	return [title, elements, extra].hash()
+
+
+# Adds the panel the first time, then changes only its elements, and only
+# when they changed. A panel from before the menus (laid out by "at") is
+# made again as a column.
 func _put(id_panel: String, title: String, elements: Array, extra: Dictionary) -> void:
+	var signature := _signature_of(title, elements, extra)
+	if _built.has(id_panel):
+		if _built[id_panel] == signature:
+			return
+		# Built by this module before, so it's a column: only its elements.
+		if ctx["server"].run({"cmd": "ui_update", "id_panel": id_panel, "elements": elements}).get("ok", false):
+			_built[id_panel] = signature
+			return
+		_built.erase(id_panel)  # removed meanwhile (ui_remove): made again below
 	var got: Dictionary = ctx["server"].run({"cmd": "ui_get", "id_panel": id_panel})
 	var visible := false
 	if got.get("ok", false):
 		if got["panel"].get("layout") == "column":
 			var updated: Dictionary = ctx["server"].run({"cmd": "ui_update", "id_panel": id_panel, "elements": elements})
-			if not updated.get("ok", false):
+			if updated.get("ok", false):
+				_built[id_panel] = signature
+			else:
 				push_error("Slopitect tools: %s could not be built: %s" % [id_panel, updated.get("error")])
 			return
 		visible = got["panel"].get("visible", false)
@@ -490,7 +553,9 @@ func _put(id_panel: String, title: String, elements: Array, extra: Dictionary) -
 		"chrome": true, "layout": "column", "visible": visible, "elements": elements}
 	panel.merge(extra)
 	var reply: Dictionary = ctx["server"].run(panel)
-	if not reply.get("ok", false):
+	if reply.get("ok", false):
+		_built[id_panel] = signature
+	else:
 		push_error("Slopitect tools: %s could not be built: %s" % [id_panel, reply.get("error")])
 
 
