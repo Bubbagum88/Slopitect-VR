@@ -77,12 +77,13 @@ var _lib: SlopitectModule
 
 func setup() -> String:
 	_skin = StandardMaterial3D.new()
-	_skin.roughness = 0.6
+	_skin.roughness = 0.7
+	_skin.metallic_specular = 0.35
 	_skin.vertex_color_use_as_albedo = true
 	_skin.vertex_color_is_srgb = true
 	_skin.rim_enabled = true  # a soft light round the edges, so the skin doesn't look like plastic
-	_skin.rim = 0.35
-	_skin.rim_tint = 0.5
+	_skin.rim = 0.45
+	_skin.rim_tint = 0.65
 	_nail_mat = StandardMaterial3D.new()
 	_nail_mat.roughness = 0.2
 	_nail_mat.metallic_specular = 0.9
@@ -216,7 +217,8 @@ func sabers_shown() -> bool:
 # The hand is built flat in the same frame as before: palm down (-Y), fingers
 # along -Z, wrist toward +Z, thumb on the side toward +X for the left hand.
 const SEGS := 14  # points round a finger
-const PALM_SEGS := 28  # points round the palm
+const PALM_SEGS := 44  # points round the palm (enough for its lines)
+const PALM_RINGS := 32  # rings wrist to knuckles
 const KNUCKLE_X := [0.0285, 0.0095, -0.0095, -0.0285]  # index to pinky (left hand; mirrored for the right)
 const KNUCKLE_Z := [-0.023, -0.025, -0.022, -0.016]  # the knuckles make an arc, middle finger furthest forward
 const SPLAY := [-3.0, 0.0, 3.0, 6.0]  # degrees each finger turns out (outward is + for the pinky side)
@@ -226,15 +228,25 @@ const THUMB_LEN := 0.065
 const THUMB_R := 0.0115
 # The palm, wrist to knuckles: [z, half width, half thickness, y, squareness].
 const PALM := [
-	[0.082, 0.020, 0.013, 0.0, 2.2], [0.076, 0.025, 0.016, 0.0, 2.3], [0.062, 0.031, 0.0165, 0.0, 2.5],
-	[0.044, 0.038, 0.016, 0.0, 2.7], [0.022, 0.042, 0.0148, 0.0, 2.9], [0.002, 0.0432, 0.0138, 0.001, 3.0],
+	[0.082, 0.018, 0.0115, 0.0, 2.2], [0.076, 0.022, 0.014, 0.0, 2.3], [0.062, 0.029, 0.0155, 0.0, 2.5],
+	[0.044, 0.037, 0.0158, 0.0, 2.7], [0.022, 0.042, 0.0148, 0.0, 2.9], [0.002, 0.0432, 0.0138, 0.001, 3.0],
 	[-0.014, 0.0425, 0.0125, 0.002, 3.0], [-0.022, 0.039, 0.0105, 0.002, 2.8], [-0.028, 0.031, 0.0072, 0.002, 2.5],
+]
+# The palm's lines, as points [across toward the thumb, z] in metres: the
+# heart line, the head line and the life line round the thumb pad.
+const PALM_LINES := [
+	[Vector2(-0.044, 0.002), Vector2(-0.02, -0.002), Vector2(0.0, -0.006), Vector2(0.014, -0.014)],
+	[Vector2(0.04, 0.004), Vector2(0.02, 0.012), Vector2(0.0, 0.02), Vector2(-0.022, 0.03)],
+	[Vector2(0.04, 0.006), Vector2(0.026, 0.02), Vector2(0.02, 0.04), Vector2(0.022, 0.06), Vector2(0.026, 0.074)],
 ]
 # Skin shading painted into the mesh (multiplies the chosen skin colour).
 const TINT_BACK := Color(0.93, 0.92, 0.92)
-const TINT_PALM := Color(1.0, 0.97, 0.95)
-const TINT_TIP := Color(1.0, 0.86, 0.84)
-const TINT_CREASE := Color(0.8, 0.77, 0.77)
+const TINT_PALM := Color(1.0, 0.96, 0.94)
+const TINT_TIP := Color(1.0, 0.84, 0.82)
+const TINT_KNUCKLE := Color(0.97, 0.82, 0.79)
+const TINT_CREASE := Color(0.77, 0.69, 0.67)
+const TINT_LINE := Color(0.8, 0.68, 0.65)
+const NAIL_TIP := Color(1.0, 0.97, 0.93)  # the free edge of a nail, lighter than its colour
 
 var _nail_mat: StandardMaterial3D
 
@@ -270,7 +282,7 @@ func _make_hand(hand: String, side: float) -> Dictionary:
 	mesh_node.skin = skel.create_skin_from_rest_transforms()
 	(ctx[hand] as Node3D).add_child(root)
 	var made := {"node": root, "hand": hand, "side": side, "skel": skel, "mesh": mesh_node, "fingers": fingers, "thumb": thumb,
-		"skin_arrays": _commit(skin), "nail_arrays": _commit(nails), "nail_of": nails["f"], "curl": [0.0, 0.0, 0.0, 0.0, 0.0]}
+		"skin_arrays": _commit(skin), "nail_arrays": _commit(nails), "nail_of": nails["f"], "nail_shade": nails["c"], "curl": [0.0, 0.0, 0.0, 0.0, 0.0]}
 	_paint(made)
 	_fit(made)
 	return made
@@ -371,9 +383,11 @@ func _spow(v: float, e: float) -> float:
 # A tube of rings joined by quads, with a rounded point closing each end.
 # Each ring: {"c": centre, "x", "y": its axes (the tube runs along x cross y
 # reversed), "rx", "ry", "e" (2 round, higher squarer), "bw": weights,
-# "tint", "crease" (darken the back)}. `mod` nudges points: (ring, x, y) ->
+# "tint", "crease" / "pcrease" (a wrinkle line on the back / palm side),
+# "knuckle" (redden and raise the back)}. `paint` recolours points:
+# (ring, x, y, tint) -> tint. `mod` nudges points: (ring, x, y) ->
 # Vector3 offset in the ring's frame (x, y, back along the tube).
-func _tube(m: Dictionary, rings: Array, segs: int, start: Vector3, end: Vector3, mod: Callable, finger := 0) -> void:
+func _tube(m: Dictionary, rings: Array, segs: int, start: Vector3, end: Vector3, mod: Callable, finger := 0, paint := Callable()) -> void:
 	var first: int = m["v"].size()
 	for r in rings:
 		for k in segs:
@@ -385,7 +399,12 @@ func _tube(m: Dictionary, rings: Array, segs: int, start: Vector3, end: Vector3,
 			var p: Vector3 = r["c"] + r["x"] * (lx + off.x) + r["y"] * (ly + off.y) + along * off.z
 			var tint: Color = r["tint"]
 			var up := sin(a)
-			tint = tint.lerp(TINT_PALM, clampf(-up, 0.0, 1.0) * 0.7) if up < 0.0 else tint.lerp(TINT_CREASE, up * r.get("crease", 0.0))
+			if up < 0.0:
+				tint = tint.lerp(TINT_PALM, -up * 0.7 * r.get("palm_tint", 1.0)).lerp(TINT_CREASE, pow(-up, 1.5) * r.get("pcrease", 0.0))
+			else:
+				tint = tint.lerp(TINT_CREASE, pow(up, 1.5) * r.get("crease", 0.0)).lerp(TINT_KNUCKLE, up * up * r.get("knuckle", 0.0) * 0.5)
+			if paint.is_valid():
+				tint = paint.call(r, lx, ly, tint)
 			_vert(m, p, r["bw"], tint, finger)
 	var last: int = first + (rings.size() - 1) * segs
 	for i in rings.size() - 1:
@@ -403,10 +422,31 @@ func _tube(m: Dictionary, rings: Array, segs: int, start: Vector3, end: Vector3,
 
 func _palm_tube(m: Dictionary, palm: int, side: float) -> void:
 	var rings := []
-	for row in PALM:
-		rings.append({"c": Vector3(0.0, row[3], row[0]), "x": Vector3.RIGHT, "y": Vector3.UP, "rx": row[1], "ry": row[2],
-			"e": row[4], "bw": _solid(palm), "tint": TINT_BACK, "z": row[0]})
-	_tube(m, rings, PALM_SEGS, Vector3(0.0, 0.0, 0.086), Vector3(0.0, 0.002, -0.031), _palm_shape.bind(side))
+	for n in PALM_RINGS:
+		var z := lerpf(PALM[0][0], PALM[-1][0], float(n) / (PALM_RINGS - 1))
+		var k := 1
+		while k < PALM.size() - 1 and z < PALM[k][0]:
+			k += 1
+		var t := inverse_lerp(PALM[k - 1][0], PALM[k][0], z)
+		var row := []
+		for c in 5:
+			row.append(lerpf(PALM[k - 1][c], PALM[k][c], t))
+		rings.append({"c": Vector3(0.0, row[3], z), "x": Vector3.RIGHT, "y": Vector3.UP, "rx": row[1], "ry": row[2],
+			"e": row[4], "bw": _solid(palm), "tint": TINT_BACK, "z": z})
+	_tube(m, rings, PALM_SEGS, Vector3(0.0, 0.0, 0.086), Vector3(0.0, 0.002, -0.031), _palm_shape.bind(side), 0, _palm_lines.bind(side))
+
+
+# The palm's lines and the wrist crease, drawn into the palm side's shading.
+func _palm_lines(r: Dictionary, x: float, y: float, tint: Color, side: float) -> Color:
+	var under := clampf((-y / r["ry"] - 0.3) / 0.4, 0.0, 1.0)
+	if under <= 0.0:
+		return tint
+	var at := Vector2(x * side, r["z"])
+	var d := absf(at.y - 0.071) * 1.4
+	for line in PALM_LINES:
+		for n in line.size() - 1:
+			d = minf(d, at.distance_to(Geometry2D.get_closest_point_to_segment(at, line[n], line[n + 1])))
+	return tint.lerp(TINT_LINE, (1.0 - smoothstep(0.0008, 0.0026, d)) * under * 0.65)
 
 
 # The palm's shape beyond its rings: the pad under the thumb, a smaller one on
@@ -432,29 +472,47 @@ func _finger_tube(m: Dictionary, nails: Dictionary, skel: Skeleton3D, palm: int,
 	var chain := [palm, bones[0], bones[1], bones[2]]
 	var tip_r := (0.9 if thumb else 0.86) * radius
 	var tip_c := length - tip_r
-	# [s along the finger, radius scale, crease]
+	# [s along the finger, radius scale, back wrinkle, palm crease, knuckle]
 	var profile: Array
 	if thumb:
-		profile = [[-0.032, 1.45, 0.0], [-0.018, 1.35, 0.0], [-0.006, 1.18, 0.0], [0.004, 1.08, 0.0], [j1 * 0.6, 1.0, 0.0],
-			[j1, 1.02, 0.6], [(j1 + j2) * 0.5, 0.95, 0.0], [j2 - 0.002, 0.96, 0.5], [(j2 + tip_c) * 0.5, 0.93, 0.0], [tip_c, 0.9, 0.0]]
+		profile = [[-0.032, 1.45], [-0.018, 1.35], [-0.006, 1.18], [0.004, 1.08, 0.0, 0.5], [j1 * 0.6, 1.0]]
+		profile += _wrinkles(j1, 1.02) + [[(j1 + j2) * 0.5, 0.95]] + _wrinkles(j2 - 0.002, 0.96)
+		profile += [[(j2 - 0.002 + tip_c) * 0.5 + 0.002, 0.93], [tip_c, 0.9]]
 	else:
-		profile = [[-0.014, 1.16, 0.0], [-0.004, 1.13, 0.3], [0.005, 1.02, 0.0], [j1 * 0.55, 0.95, 0.0], [j1, 0.99, 0.7],
-			[(j1 + j2) * 0.5, 0.9, 0.0], [j2, 0.92, 0.5], [(j2 + tip_c) * 0.5, 0.88, 0.0], [tip_c, 0.86, 0.0]]
+		profile = [[-0.014, 1.16], [-0.004, 1.13, 0.0, 0.0, 1.0], [0.005, 1.02, 0.0, 0.8], [j1 * 0.55, 0.95]]
+		profile += _wrinkles(j1, 0.99) + [[(j1 + j2) * 0.5, 0.9]] + _wrinkles(j2, 0.92)
+		profile += [[(j2 + tip_c) * 0.5, 0.88], [tip_c, 0.86]]
 	var rings := []
 	for row in profile:
-		rings.append(_finger_ring(g, row[0], radius * row[1], row[2], joints, chain, radius, tip_c, length))
+		var ring := _finger_ring(g, row[0], radius * row[1], joints, chain, radius, length)
+		if row.size() > 2:
+			ring.merge({"crease": row[2], "pcrease": row[3], "knuckle": row[4] if row.size() > 4 else 0.0}, true)
+		rings.append(ring)
 	for deg in [25.0, 50.0, 70.0]:
 		var a := deg_to_rad(deg)
-		rings.append(_finger_ring(g, tip_c + tip_r * sin(a), tip_r * cos(a), 0.0, joints, chain, radius, tip_c, length))
+		rings.append(_finger_ring(g, tip_c + tip_r * sin(a), tip_r * cos(a), joints, chain, radius, length))
 	var back := g * Vector3(0.0, 0.0, -profile[0][0] + radius)
-	_tube(m, rings, SEGS, back, g * Vector3(0.0, 0.0, -(tip_c + tip_r)), Callable(), finger)
+	_tube(m, rings, SEGS, back, g * Vector3(0.0, 0.0, -(tip_c + tip_r)), _knuckle_bump, finger)
 	_nail(nails, g, bones[2], radius, tip_c, tip_r, j2, length, profile, finger)
 
 
-func _finger_ring(g: Transform3D, s: float, r: float, crease: float, joints: Array, chain: Array, radius: float, tip_c: float, length: float) -> Dictionary:
+func _finger_ring(g: Transform3D, s: float, r: float, joints: Array, chain: Array, radius: float, length: float) -> Dictionary:
 	var tint := TINT_BACK.lerp(TINT_TIP, smoothstep(length * 0.8, length, s))
 	return {"c": g * Vector3(0.0, 0.0, -s), "x": g.basis.x, "y": g.basis.y, "rx": r * 1.05, "ry": r * 0.92, "e": 2.2,
-		"bw": _blend(s, joints, chain, radius), "tint": tint, "crease": crease}
+		"bw": _blend(s, joints, chain, radius), "tint": tint, "palm_tint": smoothstep(0.002, 0.01, s)}  # no light patch where it meets the hand
+
+
+# The fine lines over a finger joint: rings close together, alternately
+# darker and dipped on the back, with a crease on the palm side.
+func _wrinkles(at: float, scale: float) -> Array:
+	return [[at - 0.0034, scale, 0.25, 0.0], [at - 0.0013, scale * 0.985, 0.9, 0.6], [at, scale, 0.35, 0.9],
+		[at + 0.0013, scale * 0.985, 0.9, 0.6], [at + 0.0034, scale, 0.25, 0.0]]
+
+
+# Raises the back of a finger where it meets the hand, the knuckle.
+func _knuckle_bump(r: Dictionary, _x: float, y: float) -> Vector3:
+	var k: float = r.get("knuckle", 0.0)
+	return Vector3(0.0, k * 0.0018 * pow(maxf(y / r["ry"], 0.0), 3.0), 0.0) if k > 0.0 else Vector3.ZERO
 
 
 # A finger's radius scale at s, from its profile and the rounded tip.
@@ -486,7 +544,7 @@ func _nail(m: Dictionary, g: Transform3D, bone: int, radius: float, tip_c: float
 			var a := PI / 2.0 - fu * half
 			var lift := 1.0 + 0.1 * (1.0 - fu * fu) * (0.4 + 0.6 * sqrt(fv)) + 0.02
 			var p := Vector3(r * 1.05 * _spow(cos(a), 2.2) * lift, r * 0.92 * _spow(sin(a), 2.2) * lift, -s)
-			_vert(m, g * p, _solid(bone), Color.WHITE, finger)
+			_vert(m, g * p, _solid(bone), Color(smoothstep(0.72, 0.95, fv) * 0.8, 0.0, 0.0), finger)  # r: how far toward the free edge
 	for v in NV:
 		for u in NU:
 			var a0 := first + v * (NU + 1) + u
@@ -499,8 +557,9 @@ func _paint(h: Dictionary) -> void:
 	var nails: Array = (h["nail_arrays"] as Array).duplicate()
 	var colours := PackedColorArray()
 	var chosen: Array = settings["nails_" + h["hand"]]
-	for f in h["nail_of"]:
-		colours.append(Color.html(chosen[f]))
+	var shade: PackedColorArray = h["nail_shade"]
+	for n in h["nail_of"].size():
+		colours.append(Color.html(chosen[h["nail_of"][n]]).lerp(NAIL_TIP, shade[n].r))
 	nails[Mesh.ARRAY_COLOR] = colours
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, h["skin_arrays"])
