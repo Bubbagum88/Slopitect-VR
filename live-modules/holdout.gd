@@ -433,6 +433,8 @@ var _blocked := PackedByteArray()  # 1: a wall, sill or obstacle is here
 var _cell_room := PackedInt32Array()  # the room a cell is in (index in rooms), -1 outside
 var _out_fields := {}            # window id -> steps to that window from each outside cell
 var _in_field := PackedInt32Array()  # steps to you from each cell of the open rooms
+var _in_next := PackedInt32Array()   # _path_step's answers on _in_field, by cell (-2 not yet asked)
+var _out_next := {}                  # window id -> the same for its _out_fields field
 var _in_from := -2               # the cell _in_field leads to
 var _in_dirty := true            # a door opened: make _in_field again
 var _knife_prev := Vector3.ZERO
@@ -1795,7 +1797,7 @@ func _move_dead(delta: float, you: Vector3) -> void:
 				var wnd := _window(z["window"])
 				var out := Vector3(wnd["out"][0], 0, wnd["out"][1])
 				var spot := Vector3(wnd["at"][0], 0, wnd["at"][1]) + out * 0.55
-				var step := _path_step(_out_fields.get(z["window"], PackedInt32Array()), z["pos"])
+				var step := _path_step(_out_fields.get(z["window"], PackedInt32Array()), z["pos"], _out_next.get(z["window"], PackedInt32Array()))
 				if step != Vector3.INF:
 					_walk_to(z, step, speed, delta)
 				elif _walk_to(z, spot, speed, delta):
@@ -1822,13 +1824,13 @@ func _move_dead(delta: float, you: Vector3) -> void:
 					z["y"] = 0.0
 					_set_state(z, "chase")
 			"chase":
-				if _stuck(z, delta):
+				if _stuck(z, delta, you_flat):
 					continue
 				var now_in := _room_at(z["pos"])
 				if not now_in.is_empty() and open_rooms.has(now_in):
 					z["room"] = now_in
 				var target := you_flat
-				var step := _path_step(_in_field, z["pos"])
+				var step := _path_step(_in_field, z["pos"], _in_next)
 				if step != Vector3.INF:
 					target = step
 				if z["swing"] >= 0.0:
@@ -1937,11 +1939,13 @@ func _build_grid() -> void:
 		if box.position.y < 0.3:  # reaches the ground
 			_mark(Rect2(box.position.x, box.position.z, box.size.x, box.size.z).grow(BODY), _blocked, 1)
 	_out_fields.clear()
+	_out_next.clear()
 	var outside := _walkable([])
 	for wnd in _map["windows"]:
 		var out := Vector3(wnd["out"][0], 0, wnd["out"][1])
 		var seed := _cell_of(Vector3(wnd["at"][0], 0, wnd["at"][1]) + out * 0.55)
 		_out_fields[wnd["id"]] = _field(seed, outside)
+		_out_next[wnd["id"]] = _fresh_steps()
 	_in_ok_open = []
 	_in_from = -2
 	_in_dirty = true
@@ -2041,15 +2045,20 @@ func _make_in_field(cell: int) -> void:
 		_in_ok = _walkable(open) if open.has(true) else PackedByteArray()
 		_in_ok.resize(_gw * _gh)  # no room open: nowhere inside
 	_in_field = _field(cell, _in_ok)
+	_in_next = _fresh_steps()
 
 
 # Where to walk next on a field: the middle of the neighbouring cell nearest
 # the goal, or Vector3.INF when off the field or a cell or two from the goal
 # (then walk straight to it).
-func _path_step(field: PackedInt32Array, from: Vector3) -> Vector3:
+# memo keeps each cell's answer for this field (the dead crowd the same
+# cells, and a field only changes when it's made again).
+func _path_step(field: PackedInt32Array, from: Vector3, memo := PackedInt32Array()) -> Vector3:
 	var i := _cell_of(from)
 	if field.is_empty() or i < 0 or field[i] <= 1:
 		return Vector3.INF
+	if memo.size() == field.size() and memo[i] != -2:
+		return _cell_middle(memo[i]) if memo[i] >= 0 else Vector3.INF
 	var x := i % _gw
 	var z := i / _gw
 	var best := i
@@ -2066,7 +2075,17 @@ func _path_step(field: PackedInt32Array, from: Vector3) -> Vector3:
 				continue  # no cutting a corner
 			if field[n] < field[best] or (field[n] == field[best] and dx != 0 and dz != 0):
 				best = n
+	if memo.size() == field.size():
+		memo[i] = best if best != i else -1
 	return _cell_middle(best) if best != i else Vector3.INF
+
+
+# An empty memo for _path_step: one -2 (not yet asked) per cell.
+func _fresh_steps() -> PackedInt32Array:
+	var memo := PackedInt32Array()
+	memo.resize(_gw * _gh)
+	memo.fill(-2)
+	return memo
 
 
 # Where one bound for this window comes up: one of the two spawns nearest
@@ -2094,14 +2113,14 @@ func _spawn_spot(wnd: Dictionary) -> Vector3:
 # A chasing one that has hardly moved for a while, and isn't next to you,
 # is stuck (wedged in a corner or between others): it goes back out to a
 # window of your room and comes in again. Whether it was moved.
-func _stuck(z: Dictionary, delta: float) -> bool:
+func _stuck(z: Dictionary, delta: float, you_flat: Vector3) -> bool:
 	var pos: Vector3 = z["pos"]
 	if not z.has("anchor") or pos.distance_to(z["anchor"]) > STUCK_MOVE:
 		z["anchor"] = pos
 		z["still"] = 0.0
 		return false
 	z["still"] += delta
-	if z["still"] < STUCK_TIME or pos.distance_to(Vector3(_cam_local().x, 0, _cam_local().z)) < ATTACK_RANGE * 1.5:
+	if z["still"] < STUCK_TIME or pos.distance_to(you_flat) < ATTACK_RANGE * 1.5:
 		return false
 	var choices: Array = _map["windows"].filter(func(w): return w["room"] == _player_room)
 	if choices.is_empty():
@@ -2141,19 +2160,28 @@ func _walk_to(z: Dictionary, spot: Vector3, speed: float, delta: float) -> bool:
 # the next waits behind it (a queue, not a stack). Nobody is pushed into a
 # wall or out of its room.
 func _spread_out() -> void:
-	for i in _zombies.size():
-		var a: Dictionary = _zombies[i]
-		if not a["state"] in CROWDING:
-			continue
-		for j in range(i + 1, _zombies.size()):
-			var b: Dictionary = _zombies[j]
-			if not b["state"] in CROWDING:
+	# Only the crowding ones, their flat positions in packed arrays: the
+	# pairs check reads these, not the dictionaries (most pairs are apart).
+	var crowd: Array[Dictionary] = []
+	var px := PackedFloat32Array()
+	var pz := PackedFloat32Array()
+	for z in _zombies:
+		if z["state"] in CROWDING:
+			var p: Vector3 = z["pos"]
+			crowd.append(z)
+			px.append(p.x)
+			pz.append(p.z)
+	var gap2 := ZOMBIE_GAP * ZOMBIE_GAP
+	for i in crowd.size():
+		for j in range(i + 1, crowd.size()):
+			var dx := px[j] - px[i]
+			var dz := pz[j] - pz[i]
+			if dx * dx + dz * dz >= gap2:
 				continue
-			var d: Vector3 = b["pos"] - a["pos"]
-			d.y = 0.0
+			var a := crowd[i]
+			var b := crowd[j]
+			var d := Vector3(dx, 0.0, dz)
 			var l := d.length()
-			if l >= ZOMBIE_GAP:
-				continue
 			if l < 0.001:
 				d = Vector3(_rng.randf_range(-1, 1), 0, _rng.randf_range(-1, 1))
 				l = maxf(d.length(), 0.001)
@@ -2167,6 +2195,13 @@ func _spread_out() -> void:
 				_nudge(a, -push)
 			elif b_moves:
 				_nudge(b, push)
+			# Later pairs see where these two went, as before.
+			var pa: Vector3 = a["pos"]
+			var pb: Vector3 = b["pos"]
+			px[i] = pa.x
+			pz[i] = pa.z
+			px[j] = pb.x
+			pz[j] = pb.z
 
 
 func _nudge(z: Dictionary, by: Vector3) -> void:
