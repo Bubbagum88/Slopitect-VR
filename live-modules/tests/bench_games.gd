@@ -113,11 +113,21 @@ func _each(f: Callable) -> void:
 func _stackwild() -> void:
 	await _r({"cmd": "stackwild_new", "seed": 4242, "size": "medium", "replace": true})
 	var t := Time.get_ticks_msec()
+	# The game's own frames while the land is made and meshed (workers do
+	# the making; the main thread takes in their results).
+	var busy := PackedFloat64Array()
+	_g.set_process(false)
 	while not (_g._ready_now and _g._queue.is_empty() and _g._urgent.is_empty() and _g._busy.is_empty()):
+		var t1 := Time.get_ticks_usec()
+		_g._process(DT)
+		busy.append(Time.get_ticks_usec() - t1)
+		_g.set_process(false)
 		await _frames(1)
 		if Time.get_ticks_msec() - t > 60000:
 			break
-	print("BENCH stackwild world made and meshed: %d ms" % (Time.get_ticks_msec() - t))
+	busy.sort()
+	print("BENCH stackwild world made and meshed: %d ms, %d frames, main-thread frame p95 %.0f us, max %.0f us" % [
+		Time.get_ticks_msec() - t, busy.size(), busy[int(busy.size() * 0.95)], busy[-1]])
 	await _r({"cmd": "stackwild_start", "mode": "build"})
 	await _frames(5)
 	var hand := ctx.get("right") as Node3D

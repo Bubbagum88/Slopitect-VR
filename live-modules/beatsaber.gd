@@ -2322,13 +2322,14 @@ func _release(a: Dictionary) -> void:
 # Each saber's blade in track space now and last frame, its tip's recent
 # path, and how fast the tip moves.
 func _update_blades(delta: float) -> void:
-	for side in ["right", "left"]:
+	var to_track := _track.global_transform.affine_inverse()  # once a frame, not per saber
+	for side in ORDER_RIGHT_FIRST:
 		var sab: Node3D = _sabers.get(side)
 		if sab == null or not is_instance_valid(sab) or not sab.is_visible_in_tree() \
 				or (side == "left" and _song.get("mode") == "OneSaber"):  # one saber: the right one
 			_blade.erase(side)
 			continue
-		var st: Transform3D = _track.global_transform.affine_inverse() * sab.global_transform
+		var st: Transform3D = to_track * sab.global_transform
 		var base := st * Vector3(0, 0, -0.05)
 		var tip := st * Vector3(0, 0, -1.05)
 		var b: Dictionary = _blade.get(side, {})
