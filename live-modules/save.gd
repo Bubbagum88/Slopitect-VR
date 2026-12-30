@@ -38,6 +38,8 @@ var _kept := {}  # part -> its value at the last snapshot, kept if its module is
 var _restoring := false
 var _ground := ""  # the landscape's heights as saved text, made again only when it changes
 var _ground_from := 0  # the landscape module's instance id _ground was made from
+var _ground_version := 0  # goes up each time the landscape says it changed
+var _last_look := 0  # _look() at the last timed autosave that compared the world (0: none yet)
 
 
 func setup() -> String:
@@ -94,15 +96,11 @@ func _open(folder: String) -> String:
 func _notification(what: int) -> void:
 	# The headset can close the app at any time after this.
 	if what == NOTIFICATION_APPLICATION_PAUSED or what == NOTIFICATION_WM_CLOSE_REQUEST:
-		_ground = ""
-		_autosave()
-		_finish_writing()
+		_save_on_disk()
 
 
 func _exit_tree() -> void:
-	_ground = ""
-	_autosave()
-	_finish_writing()
+	_save_on_disk()
 	var landscape := instance_from_id(_ground_from) if _ground_from != 0 else null
 	if is_instance_valid(landscape) and landscape.is_connected("changed", _ground_changed):
 		landscape.disconnect("changed", _ground_changed)
@@ -162,21 +160,26 @@ func _snapshot() -> Dictionary:
 			elif _kept.has(part):
 				state[part] = _kept[part]  # unloaded since: kept until it's back
 			continue
-		match part:
-			"models":
-				state["models"] = _run({"cmd": "assets_placed"}).get("placed", [])
-			"landscape":
-				state["landscape"] = _ground_text(module)
-			"paths":
-				state["paths"] = module.call("get_paths")
-			"switches":
-				state["switches"] = module.call("get_settings")
-			"made":
-				state["made"] = module.call("get_made")
-			"joints":
-				state["joints"] = module.call("get_joints")
-		_kept[part] = state.get(part)
+		state[part] = _snapshot_part(part, module)
+		_kept[part] = state[part]
 	return state
+
+
+func _snapshot_part(part: String, module: SlopitectModule):
+	match part:
+		"models":
+			return _run({"cmd": "assets_placed"}).get("placed", [])
+		"landscape":
+			return _ground_text(module)
+		"paths":
+			return module.call("get_paths")
+		"switches":
+			return module.call("get_settings")
+		"made":
+			return module.call("get_made")
+		"joints":
+			return module.call("get_joints")
+	return null
 
 
 # Putting a world back isn't a change to undo: the deletes and spawns in it
@@ -294,6 +297,33 @@ func _ground_text(landscape: SlopitectModule) -> String:
 
 func _ground_changed() -> void:
 	_ground = ""
+	_ground_version += 1
+
+
+# A quick look at everything a save holds, as one number: each shape's and
+# placed model's name, place and colour straight from its node, and the
+# parts the modules keep. If it's the same as at the last timed autosave,
+# nothing was changed, so the full snapshot isn't taken: that goes through
+# the objects module's list, a Dictionary per shape, and was most of the
+# check's time (about 1.2 ms on a PC for 220 shapes, against 0.4 ms for
+# this). Only the timed autosave uses it; saves that must be right now
+# (save_now, closing, switching worlds) always take the full snapshot.
+func _look() -> int:
+	var seen := [_folder, _ground_version, _ground_from, _pending.keys(), _kept.keys()]
+	var world: Node3D = ctx["world"]
+	for child in world.get_children():
+		if child is MeshInstance3D:
+			var material := (child as MeshInstance3D).get_surface_override_material(0) as StandardMaterial3D
+			seen.append_array([child.name, child.transform, material.albedo_color if material else null, child.get_meta("shape", "")])
+		elif child.name == "PolyHaven":
+			for model in child.get_children():
+				if model is Node3D:
+					seen.append_array([model.name, model.transform])
+	for part in ["paths", "switches", "made", "joints"]:
+		var module := _module(PARTS[part])
+		if module != null:
+			seen.append(_snapshot_part(part, module))
+	return seen.hash()
 
 
 # Without the time, so the same world compares the same. A hash, worked out
@@ -313,6 +343,11 @@ func _autosave(in_background := false) -> void:
 	if _restoring or _folder.is_empty():
 		return
 	var started := Time.get_ticks_usec()
+	if in_background and _last_saved != -1:
+		var look := _look()
+		if look == _last_look:
+			return  # nothing a save holds has changed since the last look
+		_last_look = look
 	var state := _snapshot()
 	var taken := Time.get_ticks_usec()
 	var now := _comparable(state)
@@ -347,6 +382,13 @@ func _write_in_background(path: String, state: Dictionary) -> void:
 func _write_failed(problem: String) -> void:
 	_last_saved = -1  # try again at the next look
 	push_error("Slopitect save: " + problem)
+
+
+# Saves now, ground and all, and waits until it's on disk (closing, unloading).
+func _save_on_disk() -> void:
+	_ground = ""
+	_autosave()
+	_finish_writing()
 
 
 # Waits for a background write still going, so two writes never overlap.
