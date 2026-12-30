@@ -173,7 +173,7 @@ func _exit_tree() -> void:
 # A tile on the Menu bar (vrui.gd); "tools" also lists it
 # in the Tools menu.
 func menu_info() -> Dictionary:
-	return {"id": "terminal", "label": "Terminal", "order": 50, "panel": PANEL, "tools": true}
+	return {"id": "terminal", "label": "Terminal", "order": 50, "group": "agent", "panel": PANEL, "tools": true}
 
 
 # A button on the hand menu (pause.gd).

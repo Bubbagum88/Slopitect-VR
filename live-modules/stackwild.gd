@@ -307,7 +307,7 @@ func _exit_tree() -> void:
 # --- Menu, Settings and the windows ---------------------------------------------
 
 func menu_info() -> Dictionary:
-	return {"id": "stackwild", "label": "Stackwild", "order": 62, "action": {"cmd": "stackwild_do", "act": "toggle"}}
+	return {"id": "stackwild", "label": "Stackwild", "order": 62, "group": "play", "action": {"cmd": "stackwild_do", "act": "toggle"}}
 
 
 func hand_info() -> Dictionary:
@@ -321,7 +321,7 @@ func settings_info() -> Dictionary:
 	var sizes := []
 	for s in SIZE_ORDER:
 		sizes.append({"label": SIZE_LABELS[s], "value": s})
-	return {"title": TITLE, "order": 47, "settings": [
+	return {"title": TITLE, "order": 47, "section": "Games", "settings": [
 		{"id": "mode", "type": "choice", "label": "How you play", "value": settings["mode"], "options": modes, "columns": 2,
 			"set": {"cmd": "stackwild_set", "mode": "{value}"}},
 		{"id": "size", "type": "choice", "label": "Size of new worlds", "value": settings["size"], "options": sizes, "columns": 3,

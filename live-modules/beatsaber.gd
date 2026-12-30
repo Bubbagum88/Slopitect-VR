@@ -426,14 +426,14 @@ func _exit_tree() -> void:
 # --- Menu, Settings and the window ------------------------------------------------
 
 func menu_info() -> Dictionary:
-	return {"id": "beatsaber", "label": "Rhythm", "order": 60, "action": {"cmd": "beatsaber_do", "act": "toggle"}}
+	return {"id": "beatsaber", "label": "Rhythm", "order": 60, "group": "play", "action": {"cmd": "beatsaber_do", "act": "toggle"}}
 
 
 func settings_info() -> Dictionary:
 	var diffs := []
 	for d in DIFFICULTIES:
 		diffs.append({"label": DIFF_LABELS[d], "value": d})
-	return {"title": TITLE, "order": 45, "settings": [
+	return {"title": TITLE, "order": 45, "section": "Games", "settings": [
 		{"id": "difficulty", "type": "choice", "label": "Difficulty", "value": game["difficulty"], "options": diffs, "columns": 3,
 			"set": {"cmd": "beatsaber_set", "difficulty": "{value}"}},
 		{"id": "speed", "type": "slider", "label": "Note speed (m/s)", "min": SPEED_RANGE[0], "max": SPEED_RANGE[1], "step": 0.5,

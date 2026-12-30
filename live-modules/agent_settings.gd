@@ -35,7 +35,7 @@ func settings_info() -> Dictionary:
 	var agent: SlopitectModule = ctx["modules"].module("agent")
 	# An APK from before agent_budget has nothing to show.
 	if agent == null or not agent.has_method("budget"):
-		return {"title": "Agent budget (needs a newer APK)", "order": 890, "settings": []}
+		return {"title": "Agent budget (needs a newer APK)", "order": 890, "section": "Agent", "settings": []}
 	var budget: Dictionary = agent.call("budget")
 	var ranges: Dictionary = agent.get_script().get_script_constant_map()["BUDGET"]
 	var out := []
@@ -55,4 +55,4 @@ func settings_info() -> Dictionary:
 		out.append({"id": key, "type": "slider", "label": SLIDERS[key][0], "min": low, "max": high, "step": SLIDERS[key][1],
 			# A number set from the PC can be outside the slider's range.
 			"value": clampi(int(budget[key]), low, high), "set": {"cmd": "agent_budget", key: "{value}"}})
-	return {"title": "Agent budget", "order": 890, "settings": out}
+	return {"title": "Agent budget", "order": 890, "section": "Agent", "settings": out}

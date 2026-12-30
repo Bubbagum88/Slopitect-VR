@@ -349,7 +349,7 @@ func settings_info() -> Dictionary:
 		out.append(_comfort_slider("snap_degrees", "Snap angle (°)", 15.0))
 	else:
 		out.append(_comfort_slider("smooth_degrees", "Turn speed (°/s)", 15.0))
-	return {"title": "Moving", "order": 10, "settings": out}
+	return {"title": "Moving", "order": 10, "section": "Move", "settings": out}
 
 
 func _comfort_slider(key: String, label: String, step: float) -> Dictionary:

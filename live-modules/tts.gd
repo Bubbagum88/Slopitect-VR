@@ -128,7 +128,7 @@ func settings_info() -> Dictionary:
 			"set": {"cmd": "tts_set", "tts_sherpa_voice": "{value}"}})
 	list.append({"id": "test", "type": "button", "label": "Test the voice", "set": {"cmd": "tts_say", "text": "This is how I sound."}})
 	list.append({"id": "hush", "type": "button", "label": "Stop speaking", "set": {"cmd": "tts_stop"}})
-	return {"title": "Speech out", "order": 40, "settings": list}
+	return {"title": "Speech out", "order": 40, "section": "Speech", "settings": list}
 
 
 # Each frame while there's speech: keeps the player topped up, and turns

@@ -45,7 +45,8 @@ func _go() -> void:
 	await get_tree().create_timer(2.5).timeout
 	var hand = await _r({"cmd": "ui_get", "id_panel": "hand_menu"})
 	var hand_ids := JSON.stringify(hand.get("panel", {}).get("elements", []))
-	_check("hand menu has Textures, Assets, Prefabs", hand_ids.contains("m_library_t") and hand_ids.contains("m_library_a") and hand_ids.contains("m_library_p"), hand_ids.left(300))
+	_check("hand menu has one Library button", hand_ids.contains("m_library") and not hand_ids.contains("m_library_t"), hand_ids.left(300))
+	_check("Home tile in Create", ui.get("_apps").any(func(a): return a["id"] == "library" and a["group"] == "Create"))
 
 	# Textures, before the cdn host is allowed
 	var r = await _r({"cmd": "library_do", "act": "toggle", "tab": "Textures"})
@@ -55,6 +56,8 @@ func _go() -> void:
 	_check("12 texture tiles", grid.get("children", []).size() == 12, grid)
 	var first: Dictionary = grid.children[0] if grid.has("children") else {}
 	_check("tile has image path and pick action", str(first.get("image", "")).ends_with("t_wood_00.png") and first.get("action", {}).get("act") == "pick", first)
+	_check("tile has a 3D preview", first.get("preview", {}) == {"module": "library", "id": "t_wood_00"}, first)
+	_check("chips: All lit", (await _el("t_c0")).get("label") == "All" and (await _el("t_c0")).get("color") == "accent")
 	var st = await _r({"cmd": "library_status"})
 	_check("asks for cdn host", "cdn.polyhaven.com" in st.status, st.status)
 	_check("pages", st.tabs.Textures.pages == 3, st.tabs.Textures)
@@ -73,9 +76,33 @@ func _go() -> void:
 
 	r = await _r({"cmd": "library_do", "act": "page", "tab": "Textures", "page": "next"})
 	_check("next page", r.ok and (await _r({"cmd": "library_status"})).tabs.Textures.page == 2, r)
-	r = await _r({"cmd": "ui_press", "id_panel": "library", "id_element": "t_cat"})
+	var lib_module = ctx["modules"].module("library")
+	var ball = lib_module.preview("t_wood_00")
+	_check("texture preview: a ball wearing it", ball is MeshInstance3D and ball.mesh is SphereMesh and ball.material_override.albedo_texture != null, ball)
+	if ball: ball.free()
+	_check("bad preview ids give nothing", lib_module.preview("x_wood_00") == null and lib_module.preview("t_../x") == null and lib_module.preview("t") == null)
+	# Pointing at a tile lifts its model out, spinning; pointing away puts it back.
+	await _r({"cmd": "library_do", "act": "page", "tab": "Textures", "page": 1})
+	await _frames(3)
+	tile_control = ui.get("_views")["library"]["controls"]["t_i0"]
+	ui.call("_set_hover", tile_control, true)
+	await _frames(12)
+	var pop = ui.get("_pop")
+	_check("hover lifts the model out", ui.popped() == "library/t_wood_00" and pop != null and pop.is_inside_tree() and pop.scale.x > 0.5, ui.popped())
+	var spin: Node3D = pop.get_node("Spin") if pop else null
+	var turned := spin.rotation.y if spin else 0.0
+	await _frames(5)
+	_check("and it spins", spin != null and not is_equal_approx(spin.rotation.y, turned))
+	_check("in front of the tile", pop != null and pop.position.z > 0.02, pop.position if pop else null)
+	ui.call("_set_hover", tile_control, false)
+	await get_tree().create_timer(0.4).timeout
+	_check("away: it goes back", ui.popped() == "" and ui.get("_pop") == null and ui.get("_preview_models").has("library/t_wood_00"))
+	await _r({"cmd": "library_do", "act": "page", "tab": "Textures", "page": 2})
+	var chip := await _el("t_c1")
+	r = await _r({"cmd": "ui_press", "id_panel": "library", "id_element": "t_c1"})
 	st = await _r({"cmd": "library_status"})
-	_check("category button cycles", st.tabs.Textures.category != "" and st.tabs.Textures.page == 1 and st.tabs.Textures.items.size() == 6, st.tabs.Textures)
+	_check("a category chip picks it", st.tabs.Textures.category == chip.get("action", {}).get("category") and st.tabs.Textures.category != "" and st.tabs.Textures.page == 1 and st.tabs.Textures.items.size() == 6, st.tabs.Textures)
+	_check("and is lit", (await _el("t_c1")).get("color") == "accent" and (await _el("t_c0")).get("color") == "button")
 
 	# picking a texture
 	r = await _r({"cmd": "library_do", "act": "pick", "tab": "Textures", "id": "wood_00"})
@@ -111,6 +138,12 @@ func _go() -> void:
 	_check("12 model tiles, lightest first", agrid.get("children", []).size() == 12 and agrid.children[0].label == "Furniture 0", agrid.get("children", []).slice(0, 1))
 	_check("downloaded model is marked", agrid.children[0].get("color") == "ok", agrid.children[0])
 	await _shot("assets")
+	var model = lib_module.preview("a_furniture_00")
+	_check("downloaded model's preview is the model", model is Node3D and not model.find_children("*", "MeshInstance3D", true, false).is_empty(), model)
+	if model: model.free()
+	var card = lib_module.preview("a_" + str(agrid.children[1].preview.id).substr(2))
+	_check("a model not downloaded: a card that keeps its thumbnail", card == null or (card is MeshInstance3D and card.get_meta("still", true) == false), card)
+	if card: card.free()
 	r = await _r({"cmd": "ui_press", "id_panel": "library", "id_element": "a_i0"})
 	var placed = await _r({"cmd": "assets_placed"})
 	_check("model placed in front", placed.placed.size() == 1 and placed.placed[0].id == "furniture_00", placed)
@@ -125,8 +158,13 @@ func _go() -> void:
 	await _frames(30)
 	var pgrid = await _el("p_grid")
 	_check("prefab tile", pgrid.get("children", []).size() == 1 and pgrid.children[0].label == "hut", pgrid)
+	var hut = lib_module.preview("p_hut")
+	_check("prefab preview holds its three shapes", hut is Node3D and hut.get_child_count() == 3, hut)
+	if hut: hut.free()
+	_check("prefab tile has no file picture, a preview", not pgrid.children[0].has("image") and pgrid.children[0].preview.id == "p_hut", pgrid.children[0])
 	if OS.get_environment("PICTURE") != "":
-		_check("prefab picture drawn", FileAccess.file_exists(home + "/library/thumbs/p_hut.png"))
+		await _frames(10)
+		_check("prefab picture drawn by vrui", ui.preview_ready("library", "p_hut"))
 	await _shot("prefabs")
 	r = await _r({"cmd": "ui_press", "id_panel": "library", "id_element": "p_i0"})
 	_check("prefab placed", r.get("ok", false) and ctx["world"].has_node("hut_base_2"), r)

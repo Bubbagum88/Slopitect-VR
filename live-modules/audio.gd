@@ -630,7 +630,7 @@ func settings_info() -> Dictionary:
 			"value": settings[level], "set": {"cmd": "audio_set", level: "{value}"}})
 	out.append({"id": "mono", "type": "toggle", "label": "Mono output (one ear)", "value": settings["mono"], "set": {"cmd": "audio_set", "mono": "{value}"}})
 	out.append({"id": "muted", "type": "toggle", "label": "Mute all sound", "value": settings["muted"], "set": {"cmd": "audio_set", "muted": "{value}"}})
-	return {"title": "Sound", "order": 40, "settings": out}
+	return {"title": "Sound", "order": 40, "section": "Sound", "settings": out}
 
 
 func _set_command(request: Dictionary) -> Dictionary:

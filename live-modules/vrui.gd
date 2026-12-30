@@ -3,10 +3,10 @@ extends SlopitectModule
 # Slopitect live module "vrui": every window in the app, as data. (It was
 # ui.gd; the ui_* commands, user://ui.json and ui_config keep their names,
 # so saved panels and other modules carry on. Modules find it with
-# module("vrui"), or module("ui") for the older one.)
+# module("vrui").)
 # A panel is a list of elements (text, buttons, input boxes, plain boxes)
 # with a place: in front of you when it opens, on the left wrist, or fixed in
-# the world. The menu bar, the wrist panel and the agent's chat window are
+# the world. Home (the launcher) and the agent's chat window are
 # all panels, and you or the agent can change, add, move and remove any of
 # them while the app runs, with the ui_* commands. Everything is saved on the
 # headset and loaded at the next start.
@@ -31,8 +31,8 @@ extends SlopitectModule
 # A panel with "chrome" gets a title bar: pull the trigger on it and move
 # the controller to carry the panel, and its x closes it. "pages" puts tabs
 # under the title; an element with a "page" shows only on that tab.
-# The Menu bar is also the launcher: any module with menu_info() gets a
-# tile on it (see _scan_apps), so a module needs no button of its own.
+# Home is the launcher: any module with menu_info() gets a tile on it,
+# in its section (see _scan_apps), so a module needs no button of its own.
 # Pointing gives feedback: the button lights up, a dot shows where you
 # point, and the controller ticks (controls.pulse) on hover and press.
 #
@@ -51,10 +51,22 @@ extends SlopitectModule
 # on it and moving along picks whole rows to copy. A button with an "image" (a picture
 # file in the Slopitect folder) shows it over its label: a tile in a
 # browser. Docs: docs/VR-UI.md.
+#
+# How it feels (see Feel): a button lifts and glows as you point at it,
+# pushes in while the trigger is down and runs when you let go on it (slide
+# off to cancel); windows grow in and fade out; the laser lights up on
+# anything you can press; every touch has a tick on the controller and a
+# small sound made here and played through audio.gd's Menus volume (silent
+# without audio.gd). A button with a "preview" ({module, id}) shows a small
+# 3D picture of what it stands for, drawn once from the node that module's
+# preview(id) gives; pointing at it lifts that thing out of the tile as a
+# real little model, spinning. Home ("home") is the one launcher: a sidebar
+# of sections (each module's menu_info() "group") and the tiles in it.
 
 const SAVE_PATH := "user://ui.json"
 const CONFIG_PATH := "user://ui_config.json"  # the theme, from the PC only
-const OLD_MENU_PATH := "user://menu.json"  # the menu module's file, before panels
+const HOME := "home"  # the launcher panel
+const OLD_BAR := "bar"  # the Menu bar Home took over from
 const UI_LAYER := 1 << 19  # physics layer 20, used only by panels
 const LASER_LENGTH := 3.0
 const POLL_SECONDS := 0.5
@@ -66,6 +78,30 @@ const MAX_INPUT := 500
 const MAX_PAGES := 8
 const PLACES := ["front", "wrist", "world", "follow", "hand"]
 const LAYOUTS := ["free", "grid", "column", "row"]
+const GROUPS := ["World", "Create", "Play", "Agent", "Me", "Other"]  # Home's sections, in order (menu_info "group")
+const GROUP_OTHER := "Other"
+const SIDEBAR_WIDTH := 0.15  # a sidebar's tabs (pages down the left side)
+const HOME_COLUMNS := 4
+const HOME_CELL := Vector2(0.15, 0.085)
+# Feel: how far and how fast things move, in pixels of a panel's picture and seconds.
+const LIFT_SECONDS := 0.08  # a button lifting to the pointer, or settling back
+const PUSH_SECONDS := 0.05  # pushing in and coming back out
+const LIFT_PX := 3.0  # how much bigger a lifted button draws
+const PUSH_PX := 2.0  # how much smaller a pushed one draws
+const SHADOW_PX := 7.0  # the shadow under a lifted button
+const OPEN_SECONDS := 0.14  # a window growing in
+const CLOSE_SECONDS := 0.1  # and fading out
+const OPEN_FROM := 0.86  # the size a window grows from
+const HOVER_SOUND_GAP := 0.05  # seconds between hover ticks, so sweeping across a grid isn't a buzz
+const SOUND_RATE := 22050
+# Previews: a button's 3D picture, and the model that lifts out on hover.
+const PREVIEW_PX := 160
+const PREVIEW_KEEP := 8  # preview models kept ready for the next hover; more and the oldest go
+const POP_OUT := 0.035  # metres the model floats in front of its tile
+const POP_SECONDS := 0.16
+const POP_SPIN := 1.6  # radians a second
+const POP_BOB := 0.004  # metres up and down
+const POP_FILL := 0.42  # of the tile's smaller side: the model's radius
 const ELEMENT_TYPES := ["text", "button", "input", "box", "toggle", "slider", "row", "column", "grid"]
 const CONTAINERS := ["row", "column", "grid"]
 const MAX_DEPTH := 6  # rows in columns in grids...
@@ -210,6 +246,19 @@ var _since_apps := APPS_SECONDS
 var _following := {}  # id_panel -> the Transform3D a follow panel is easing to
 var _home_ghost: MeshInstance3D  # the outline of a hand panel's spot while you carry it near
 var _images := {}  # path -> {"time": modified, "texture": ImageTexture or null}, see _image
+var _moving := {}  # instance id -> Control: buttons lifting, settling or pushing (see Feel)
+var _press := {}  # what the trigger went down on: {panel, element, kind, value}, run when it comes up on it
+var _windows_moving := {}  # id_panel -> {"t": seconds, "open": bool}: windows growing in or fading out
+var _sounds := {}  # name -> AudioStreamWAV, made once in setup
+var _since_hover_sound := 0.0
+var _previews := {}  # "module/id" -> ImageTexture, or null if it can't be drawn
+var _preview_queue: Array = []  # keys waiting for their picture, drawn one at a time
+var _drawing_preview := false
+var _preview_models := {}  # "module/id" -> Node3D ready to lift out (not in the tree), newest last
+var _pop: Node3D  # the model lifted out of the tile you point at
+var _pop_key := ""
+var _pop_t := 0.0  # seconds since it came out
+var _pop_leaving := false
 
 
 func setup() -> String:
@@ -264,6 +313,7 @@ func setup() -> String:
 	_cursor.material_override = _flat_material(_theme_color("cursor"))
 	_cursor.visible = false
 	add_child(_cursor)
+	_make_sounds()
 
 	_load()
 	for panel in panels:
@@ -291,9 +341,10 @@ func _tell(id_panel: String) -> void:
 func _exit_tree() -> void:
 	_save_now()  # a change made this frame isn't lost
 	wait_for_save()
-	for node in _holders.values() + [_ray, _laser, _home_ghost]:
+	for node in _holders.values() + [_ray, _laser, _home_ghost, _pop] + _preview_models.values():
 		if node and is_instance_valid(node):
 			node.queue_free()
+	_preview_models.clear()
 
 
 # Whether the Yes/No window is asking. The APK's confirm module sets
@@ -339,14 +390,27 @@ func _physics_process(_delta: float) -> void:
 		length = _right.global_position.distance_to(point)
 		_cursor.global_position = point + _ray.get_collision_normal() * 0.002
 	_cursor.visible = hit != null
-	# Only show the laser while a panel is out that it can point at.
+	# Only show the laser while a panel is out that it can point at. On
+	# something you can press it's lit and thicker, and the dot grows; while
+	# the trigger holds a press the dot shrinks, like a finger pressing in.
+	var lit := _hovered != null and _hovered.has_meta("hover")
 	_laser.visible = hit != null or _any_open()
-	_laser.scale = Vector3(1, 1, length)
+	var width := 1.8 if lit else 1.0
+	_laser.scale = Vector3(width, width, length)
 	_laser.position = Vector3(0, 0, -length / 2.0)
+	(_laser.material_override as StandardMaterial3D).albedo_color = _theme_color("accent").lightened(0.2) if lit else _theme_color("laser")
+	_cursor.scale = Vector3.ONE * ((0.75 if not _press.is_empty() else 1.5) if lit else 1.0)
 
 
 func _process(delta: float) -> void:
 	_follow(delta)
+	_since_hover_sound += delta
+	if not _moving.is_empty():
+		_move_buttons(delta)
+	if not _windows_moving.is_empty():
+		_move_windows(delta)
+	if _pop != null:
+		_move_pop(delta)
 	if _lib == null:  # with lib, the Menu's tiles are looked at again on events
 		_since_apps += delta
 		if _since_apps >= APPS_SECONDS:
@@ -417,6 +481,7 @@ func on_action(action: String, down: bool) -> bool:
 					_end_slide()
 				_selecting = ""
 				_end_drag()
+				_release_press()
 				return true
 			return false
 		"grab_right":
@@ -569,6 +634,10 @@ func _hide_home_ghost() -> void:
 		_home_ghost.visible = false
 
 
+# The trigger went down on a panel. Carrying (title bar), picking an input
+# box, holding a slider and picking text rows start now; a button, tile,
+# tab, close, Pin or back arrow pushes in and runs when the trigger comes up
+# while still on it (_release_press), so sliding off cancels a mistake.
 func _on_point_pressed() -> void:
 	if not _pointing.is_empty():
 		_focus_window(_pointing)
@@ -579,48 +648,100 @@ func _on_point_pressed() -> void:
 	var index := _index_of(id_panel)
 	if index == -1:
 		return
-	match _hovered.get_meta("kind", "element"):
-		"title":
-			_start_drag()
+	var kind: String = _hovered.get_meta("kind", "element")
+	if kind == "title":
+		_start_drag()
+		return
+	if kind == "element":
+		var element := _element(id_panel, _hovered.get_meta("element"))
+		if element.is_empty():
 			return
+		match element["type"]:
+			"input":
+				_pulse(0.2, 0.02)
+				_sound("down")
+				_set_focus(id_panel + "/" + element["id"])
+				return
+			"slider":
+				_pulse(0.2, 0.02)
+				_sound("down")
+				_sliding = id_panel + "/" + element["id"]
+				_slide_value = float(element["value"])
+				_slide_follow()
+				return
+			"button", "toggle":
+				pass
+			_:
+				return
+	_press = _identity(_hovered)
+	_push(_hovered, true)
+	_pulse(0.25, 0.02)
+	_sound("down")
+
+
+# What a pointable stands for, so a press still finds it if its panel was
+# drawn again while the trigger was down.
+func _identity(control: Control) -> Dictionary:
+	return {"panel": control.get_meta("panel"), "element": control.get_meta("element"),
+		"kind": control.get_meta("kind", "element"), "value": control.get_meta("value", "")}
+
+
+func _find_pointable(identity: Dictionary) -> Control:
+	if not _views.has(identity.get("panel", "")):
+		return null
+	for control in _views[identity["panel"]]["pointables"]:
+		if is_instance_valid(control) and _identity(control) == identity:
+			return control
+	return null
+
+
+# The trigger came up: run what it went down on if the pointer is still on
+# it, otherwise let it go without running.
+func _release_press() -> void:
+	if _press.is_empty():
+		return
+	var identity := _press
+	_press = {}
+	var control := _find_pointable(identity)
+	if control:
+		_push(control, false)
+	if _hovered == null or _identity(_hovered) != identity:
+		return  # slid off: cancelled
+	_activate(_hovered)
+
+
+# A button, tile, tab, close, Pin or back arrow is pressed (the trigger let
+# go on it).
+func _activate(control: Control) -> void:
+	var id_panel: String = control.get_meta("panel")
+	var index := _index_of(id_panel)
+	if index == -1:
+		return
+	_pulse(0.5, 0.04)
+	match control.get_meta("kind", "element"):
 		"close":
-			_pulse(0.4, 0.04)
 			_set_visible(panels[index], false)
 			return
 		"pin":
-			_pulse(0.4, 0.04)
+			_sound("click")
 			_set_keep_place(panels[index], not panels[index]["keep_place"])
 			return
 		"tab":
-			_pulse(0.4, 0.04)
-			_set_page(panels[index], _hovered.get_meta("value"))
+			_sound("click")
+			_set_page(panels[index], control.get_meta("value"))
 			return
 		"app":
-			_pulse(0.4, 0.04)
-			_flash(_hovered)
-			_open_app(id_panel, _hovered.get_meta("value"))
+			_sound("click")
+			_open_app(id_panel, control.get_meta("value"))
 			return
 		"back":
-			_pulse(0.4, 0.04)
 			_back(id_panel)
 			return
-	var id_element: String = _hovered.get_meta("element")
-	var element := _element(id_panel, id_element)
+	var element := _element(id_panel, control.get_meta("element"))
 	if element.is_empty():
 		return
-	match element["type"]:
-		"input":
-			_pulse(0.2, 0.02)
-			_set_focus(id_panel + "/" + id_element)
-		"button", "toggle":
-			_pulse(0.4, 0.04)
-			_flash(_hovered)
-			press(id_panel, id_element)
-		"slider":
-			_pulse(0.2, 0.02)
-			_sliding = id_panel + "/" + id_element
-			_slide_value = float(element["value"])
-			_slide_follow()
+	_sound("toggle" if element["type"] == "toggle" else "click")
+	press(id_panel, element["id"])
 
 
 # Pin on: the window stays where you put it, across restarts. Off: it opens
@@ -642,9 +763,20 @@ func _set_visible(panel: Dictionary, on: bool) -> void:
 		_openers.erase(panel["id_panel"])
 		if panel["chrome"]:
 			_build(panel["id_panel"])  # no back arrow the next time it opens
+	var was: bool = panel["visible"]
 	panel["visible"] = on
-	_holders[panel["id_panel"]].visible = on
 	_set_pointable(_holders[panel["id_panel"]], on)
+	if on:
+		_holders[panel["id_panel"]].visible = true
+	elif not was or not _holders[panel["id_panel"]].is_visible_in_tree():
+		_holders[panel["id_panel"]].visible = false
+	if on != was:
+		# It grows in, or fades out and then hides (_move_windows).
+		_start_window_motion(panel["id_panel"], on)
+		if not on and _pop != null and is_instance_valid(_pop) and _holders[panel["id_panel"]].is_ancestor_of(_pop):
+			_drop_pop()
+		if panel["place"] != "hand":
+			_sound("open" if on else "close")
 	if on:
 		_since_poll = POLL_SECONDS
 		_focus_window(panel["id_panel"])  # a window you open is the one you're about to use
@@ -696,6 +828,8 @@ func _open_menu(from: String, to: String) -> Dictionary:
 	target["visible"] = true
 	holder.visible = true
 	_set_pointable(holder, true)
+	_start_window_motion(to, true)
+	_sound("open")
 	_since_poll = POLL_SECONDS
 	var opener: Dictionary = panels[_index_of(from)]
 	opener["visible"] = false
@@ -843,7 +977,11 @@ func _slide_follow() -> void:
 		return
 	var track := (control.get_node("Inside") as Control).get_global_rect()
 	var t := clampf((_picture_point(parts[0], hit).x - track.position.x) / maxf(track.size.x, 1.0), 0.0, 1.0)
-	_slide_value = _snap_value(element, lerpf(element["min"], element["max"], t))
+	var value := _snap_value(element, lerpf(element["min"], element["max"], t))
+	if element["step"] > 0.0 and not is_equal_approx(value, _slide_value):
+		_pulse(0.12, 0.01)  # a notch for each step it passes
+		_sound("step")
+	_slide_value = value
 	_show_slider(control, element, _slide_value, parts[0])
 
 
@@ -900,24 +1038,28 @@ func _page_command(request: Dictionary) -> Dictionary:
 # --- The launcher -------------------------------------------------------------------
 
 # Any loaded module with menu_info() gets a tile on every panel with "apps"
-# (the Menu bar). menu_info() returns {"id", "label", "order" (lower first,
-# 100 by default), and "panel": the id_panel it shows and hides, or
-# "action": a command to run}. Tiles come and go with their modules.
+# (Home). menu_info() returns {"id", "label", "order" (lower first, 100 by
+# default), "group" (Home's section: world, create, play, agent or me;
+# anything else goes under Other), and "panel": the id_panel it shows and
+# hides, or "action": a command to run}, or a list of those for several
+# tiles. Tiles come and go with their modules. A panel with "apps" and
+# "sidebar" has a tab for each section that has tiles.
 func _scan_apps() -> void:
 	var found := []
 	for panel in panels:
 		if not panel["menu"].is_empty():
-			found.append({"id": "panel_" + panel["id_panel"], "label": panel["menu"], "order": 50, "panel": panel["id_panel"], "action": {}})
+			found.append({"id": "panel_" + panel["id_panel"], "label": panel["menu"], "order": 50, "group": _group_of(panel["group"]), "panel": panel["id_panel"], "action": {}})
 	for child in ctx["modules"].get_children():
 		if child == self or not child.has_method("menu_info"):
 			continue
-		var info = child.call("menu_info")
-		var problem := _check_app(info)
-		if not problem.is_empty():
-			push_error("Slopitect ui: %s's menu_info() %s" % [child.name, problem])
-			continue
-		found.append({"id": info["id"], "label": info["label"], "order": int(info.get("order", 100)),
-			"panel": info.get("panel", ""), "action": info.get("action", {})})
+		var infos = child.call("menu_info")
+		for info in (infos if typeof(infos) == TYPE_ARRAY else [infos]):
+			var problem := _check_app(info)
+			if not problem.is_empty():
+				push_error("Slopitect ui: %s's menu_info() %s" % [child.name, problem])
+				continue
+			found.append({"id": info["id"], "label": info["label"], "order": int(info.get("order", 100)), "group": _group_of(info.get("group", "")),
+				"panel": info.get("panel", ""), "action": info.get("action", {})})
 	found.sort_custom(func(x, y): return [x["order"], x["label"]] < [y["order"], y["label"]])
 	# A tile is lit while its window is open, so that's part of what's drawn.
 	var open := []
@@ -929,9 +1071,32 @@ func _scan_apps() -> void:
 		return
 	_apps_signature = signature
 	_apps = found
+	var groups := GROUPS.filter(func(g): return found.any(func(app): return app["group"] == g))
 	for panel in panels:
-		if panel["apps"]:
-			_build(panel["id_panel"])
+		if not panel["apps"]:
+			continue
+		if panel["sidebar"] and panel["chrome"]:
+			# Its tabs are the sections that have tiles, plus any its own
+			# elements are on (Home's shapes are on Create).
+			var pages: Array = groups.duplicate()
+			for element in panel["elements"]:
+				if element.has("page") and not element["page"] in pages:
+					pages.append(element["page"])
+			pages.sort_custom(func(x, y): return GROUPS.find(x) < GROUPS.find(y))
+			if pages.is_empty():
+				pages = [GROUPS[0]]
+			panel["pages"] = pages.slice(0, MAX_PAGES)
+			if not panel["page"] in panel["pages"]:
+				panel["page"] = panel["pages"][0]
+		_build(panel["id_panel"])
+
+
+func _group_of(group) -> String:
+	if typeof(group) == TYPE_STRING:
+		for known in GROUPS:
+			if known.to_lower() == group.to_lower():
+				return known
+	return GROUP_OTHER
 
 
 func _check_app(info) -> String:
@@ -941,6 +1106,8 @@ func _check_app(info) -> String:
 		return "needs \"label\", text of 1 to 24 characters"
 	if info.has("order") and typeof(info["order"]) not in [TYPE_INT, TYPE_FLOAT]:
 		return "\"order\" must be a number"
+	if info.has("group") and typeof(info["group"]) != TYPE_STRING:
+		return "\"group\" must be one of %s" % [GROUPS]
 	if info.has("panel") == info.has("action"):
 		return "needs one of \"panel\" (an id_panel to show and hide) or \"action\" (a command)"
 	if info.has("panel") and not _good_id(info["panel"]):
@@ -1365,7 +1532,7 @@ func settings_info() -> Dictionary:
 	var options := []
 	for size in TEXT_SIZES:
 		options.append({"label": size.capitalize(), "value": size})
-	return {"title": "Text size", "order": 20, "settings": [
+	return {"title": "Text size", "order": 20, "section": "Look", "settings": [
 		{"id": "text_size", "type": "choice", "value": now, "options": options, "set": {"cmd": "ui_text_size", "size": "{value}"}},
 	]}
 
@@ -1435,7 +1602,7 @@ func _check_panel(data: Dictionary, is_new: bool, check_actions: bool) -> Dictio
 		return {"error": "a panel \"%s\" already exists" % id}
 	var panel := {"id_panel": id}
 	for key in data:
-		if not key in ["id_panel", "title", "place", "distance", "height", "position", "rotation", "size", "color", "visible", "toggle", "layout", "columns", "cell", "elements", "chrome", "pages", "page", "apps", "menu", "hand", "scale", "home", "keep_place", "focusable"]:
+		if not key in ["id_panel", "title", "place", "distance", "height", "position", "rotation", "size", "color", "visible", "toggle", "layout", "columns", "cell", "elements", "chrome", "pages", "page", "apps", "menu", "hand", "scale", "home", "keep_place", "focusable", "sidebar", "group"]:
 			return {"error": "panel %s: unknown field \"%s\"" % [id, key]}
 	panel["title"] = data.get("title", id)
 	if typeof(panel["title"]) != TYPE_STRING or panel["title"].length() > 60:
@@ -1482,10 +1649,13 @@ func _check_panel(data: Dictionary, is_new: bool, check_actions: bool) -> Dictio
 		if not _good_color(data["color"]):
 			return {"error": "panel %s: \"color\" must be a theme name, a colour name or #rrggbb" % id}
 		panel["color"] = data["color"]
-	for key in ["chrome", "apps"]:
+	for key in ["chrome", "apps", "sidebar"]:
 		panel[key] = data.get(key, false)
 		if typeof(panel[key]) != TYPE_BOOL:
 			return {"error": "panel %s: \"%s\" must be true or false" % [id, key]}
+	panel["group"] = data.get("group", "")
+	if typeof(panel["group"]) != TYPE_STRING or panel["group"].length() > 20:
+		return {"error": "panel %s: \"group\" (the Home section of its tile) is one of %s (anything else goes under Other), or \"\"" % [id, GROUPS]}
 	panel["menu"] = data.get("menu", "")
 	if typeof(panel["menu"]) != TYPE_STRING or panel["menu"].length() > 24:
 		return {"error": "panel %s: \"menu\" must be the label of its tile on the Menu (up to 24 characters), or \"\" for none" % id}
@@ -1564,7 +1734,7 @@ func _check_element(data: Dictionary, panel: Dictionary, check_actions: bool, de
 		"grid": ["type", "id", "children", "gap", "columns"],
 	}
 	fields["text"].append_array(["scroll", "height", "select"])
-	fields["button"].append_array(["open", "image"])
+	fields["button"].append_array(["open", "image", "preview"])
 	for key in data:
 		if not key in fields[type] and not key in ["page", "grow"]:
 			return {"error": "unknown field \"%s\" for a %s (it has %s)" % [key, type, ", ".join(fields[type])]}
@@ -1691,6 +1861,12 @@ func _check_element(data: Dictionary, panel: Dictionary, check_actions: bool, de
 				if type != "button" or not _good_image_path(data["image"]):
 					return {"error": "\"image\" must be a .png, .jpg or .webp file in the Slopitect folder (%s/...) or user://" % _slopitect_home()}
 				element["image"] = data["image"]
+			if data.has("preview"):
+				var preview = data["preview"]
+				if type != "button" or typeof(preview) != TYPE_DICTIONARY or preview.size() != 2 or not _good_id(preview.get("module")) \
+						or typeof(preview.get("id")) != TYPE_STRING or preview["id"].is_empty() or preview["id"].length() > 120 or "/" in preview["module"]:
+					return {"error": "\"preview\" must be {\"module\": a module with preview(id), \"id\": text of 1 to 120 characters}"}
+				element["preview"] = {"module": preview["module"], "id": preview["id"]}
 			if data.has("clear_input"):
 				if not _good_id(data["clear_input"]):
 					return {"error": "\"clear_input\" must be the id of an input box on this panel"}
@@ -1833,10 +2009,13 @@ func _remove_in(elements: Array, id_element: String) -> bool:
 func _drop_holder(id_panel: String) -> void:
 	if _holders.has(id_panel):
 		var holder: Node3D = _holders[id_panel]
+		if _pop != null and is_instance_valid(_pop) and holder.is_ancestor_of(_pop):
+			_drop_pop()  # the model goes back to be kept, not freed with the window
 		_holders.erase(id_panel)
 		holder.get_parent().remove_child(holder)
 		holder.queue_free()
 	_views.erase(id_panel)
+	_windows_moving.erase(id_panel)
 	if _pointing == id_panel:
 		_pointing = ""
 		_hovered = null
@@ -1881,14 +2060,36 @@ func _build(id_panel: String) -> void:
 	stack.add_theme_constant_override("separation", _px(GAP))
 	frame.add_child(stack)
 	var above := 0  # pixels of title, tabs and tiles above the elements
-	for row in [_title_bar(panel, view) if panel["chrome"] else null,
-			_tabs(panel, view) if not panel["pages"].is_empty() else null,
-			_app_tiles(panel, view) if panel["apps"] and not _apps.is_empty() else null]:
-		if row != null:
-			stack.add_child(row)
-			above += int(row.get_combined_minimum_size().y) + _px(GAP)
+	var aside := 0  # pixels of sidebar left of them
+	var sidebar: bool = panel["sidebar"] and not panel["pages"].is_empty()
+	var beside: VBoxContainer = stack
+	if panel["chrome"]:
+		var bar := _title_bar(panel, view)
+		stack.add_child(bar)
+		above += int(bar.get_combined_minimum_size().y) + _px(GAP)
+	if sidebar:
+		# The tabs go down the left side, and the rest sits beside them.
+		var split := HBoxContainer.new()
+		split.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		split.add_theme_constant_override("separation", _px(GAP) * 2)
+		stack.add_child(split)
+		var side := _tabs(panel, view)
+		split.add_child(side)
+		aside = int(side.get_combined_minimum_size().x) + _px(GAP) * 2
+		beside = VBoxContainer.new()
+		beside.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		beside.add_theme_constant_override("separation", _px(GAP))
+		split.add_child(beside)
+	elif not panel["pages"].is_empty():
+		var tabs := _tabs(panel, view)
+		stack.add_child(tabs)
+		above += int(tabs.get_combined_minimum_size().y) + _px(GAP)
+	var tiles := _app_tiles(panel, view) if panel["apps"] else null
+	if tiles != null:
+		beside.add_child(tiles)
+		above += int(tiles.get_combined_minimum_size().y) + _px(GAP)
 	var content := _content(panel, view)
-	stack.add_child(content)
+	beside.add_child(content)
 	var notice := _label("", theme_values["font_small"], _theme_color("notice"), false, "center")
 	notice.custom_minimum_size.y = _font_px(theme_values["font_small"]) * 1.4
 	notice.clip_text = true
@@ -1909,8 +2110,8 @@ func _build(id_panel: String) -> void:
 	# background for panels laid out by "at", the middle otherwise.
 	var origin := px / 2.0
 	if view.has("origin"):
-		var inner := px.x - 2 * _px(PADDING)
-		var content_x := _px(PADDING) + (inner - content.custom_minimum_size.x) / 2.0
+		var inner := px.x - 2 * _px(PADDING) - aside
+		var content_x := _px(PADDING) + aside + (inner - content.custom_minimum_size.x) / 2.0
 		origin = Vector2(content_x, _px(PADDING) + above) + view["origin"]
 	var scale: float = panel["scale"]
 	var size_m := px / PX_PER_M * scale
@@ -2016,17 +2217,23 @@ func _small_button(view: Dictionary, id_panel: String, kind: String, text: Strin
 	return button
 
 
+# The tabs: across under the title, or down the left side ("sidebar"),
+# where each is a bigger button and the one you're on is lit.
 func _tabs(panel: Dictionary, view: Dictionary) -> Control:
-	var row := HBoxContainer.new()
+	var side: bool = panel["sidebar"]
+	var row: BoxContainer = VBoxContainer.new() if side else HBoxContainer.new()
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_theme_constant_override("separation", _px(GAP))
 	for page in panel["pages"]:
 		var color := _theme_color("accent") if page == panel["page"] else _theme_color("button")
 		var tab := PanelContainer.new()
-		tab.custom_minimum_size = Vector2(_px(0.08), _px(TAB_BAR))
-		tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		if side:
+			tab.custom_minimum_size = Vector2(_px(SIDEBAR_WIDTH), _px(TAB_BAR * 1.35))
+		else:
+			tab.custom_minimum_size = Vector2(_px(0.08), _px(TAB_BAR))
+			tab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_pointable(view, tab, panel["id_panel"], "", "tab", page, color, BUTTON_RADIUS)
-		var label := _label(page, theme_values["font_small"], _theme_color("text"), false, "center")
+		var label := _label(page, theme_values["font_body"] if side else theme_values["font_small"], _theme_color("text"), false, "left" if side else "center")
 		_one_line(label, 0.0)
 		tab.add_child(label)
 		row.add_child(tab)
@@ -2035,18 +2242,25 @@ func _tabs(panel: Dictionary, view: Dictionary) -> Control:
 
 # The launcher's tiles, in rows above the panel's own elements. They share
 # the panel's width (its "size") between them; a panel without one gets
-# tiles APP_CELL wide.
+# tiles APP_CELL wide. With a sidebar (Home) only the section shown has its
+# tiles, bigger and four to a row.
 func _app_tiles(panel: Dictionary, view: Dictionary) -> Control:
+	var shown := _apps
+	var sidebar: bool = panel["sidebar"] and not panel["pages"].is_empty()
+	if sidebar:
+		shown = _apps.filter(func(app): return app["group"] == panel["page"])
+	if shown.is_empty():
+		return null
 	var grid := GridContainer.new()
 	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	grid.columns = mini(_apps.size(), APP_COLUMNS)
-	grid.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	var cell := APP_CELL
-	if panel.has("size"):
+	grid.columns = HOME_COLUMNS if sidebar else mini(shown.size(), APP_COLUMNS)
+	grid.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if sidebar else Control.SIZE_SHRINK_CENTER
+	var cell := HOME_CELL if sidebar else APP_CELL
+	if panel.has("size") and not sidebar:
 		cell.x = (panel["size"][0] - GAP * (grid.columns - 1)) / grid.columns
 	grid.add_theme_constant_override("h_separation", _px(GAP))
 	grid.add_theme_constant_override("v_separation", _px(GAP))
-	for app in _apps:
+	for app in shown:
 		var open: bool = not app["panel"].is_empty() and _index_of(app["panel"]) != -1 and panels[_index_of(app["panel"])]["visible"]
 		var tile := PanelContainer.new()
 		tile.name = "App_" + app["id"]
@@ -2184,10 +2398,11 @@ func _control_for(id_panel: String, element: Dictionary, view: Dictionary, size:
 		"button":
 			control = PanelContainer.new()
 			_pointable(view, control, id_panel, element["id"], "element", "", color, BUTTON_RADIUS)
-			var font := _button_font(size) if not element.has("image") else mini(_button_font(size), theme_values["font_small"])
+			var pictured: bool = element.has("image") or element.has("preview")
+			var font := _button_font(size) if not pictured else mini(_button_font(size), theme_values["font_small"])
 			var label := _label(element["label"], font, _theme_color("text"), false, "center")
 			_one_line(label, size.x - 2 * _px(BUTTON_PADDING) if size.x > 0.0 else 0.0)
-			if element.has("image"):
+			if pictured:
 				# The picture fills what the label leaves; until its file is
 				# there (a thumbnail still downloading) the space stays empty.
 				var stack := VBoxContainer.new()
@@ -2199,8 +2414,18 @@ func _control_for(id_panel: String, element: Dictionary, view: Dictionary, size:
 				picture.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 				picture.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 				picture.size_flags_vertical = Control.SIZE_EXPAND_FILL
-				picture.texture = _image(element["image"])
-				picture.set_meta("image", element["image"])
+				if element.has("image"):
+					picture.texture = _image(element["image"])
+					picture.set_meta("image", element["image"])
+				if element.has("preview"):
+					# Its 3D picture once drawn (the image until then), and the
+					# model that lifts out when pointed at.
+					var key := _preview_key(element["preview"])
+					control.set_meta("preview", key)
+					if _previews.get(key) != null:
+						picture.texture = _previews[key]
+					else:
+						_queue_preview(key)
 				stack.add_child(picture)
 				stack.add_child(label)
 				control.add_child(stack)
@@ -2827,54 +3052,433 @@ func _notice(id_panel: String, text: String) -> void:
 # plain text and backgrounds don't react.
 func _set_hover(control: Control, on: bool) -> void:
 	if control == null or not is_instance_valid(control) or not control.has_meta("hover"):
+		if not on:
+			_end_pop()
 		return
-	(control.get_meta("style") as StyleBoxFlat).bg_color = control.get_meta("hover") if on else control.get_meta("color")
-	_redraw(control.get_meta("panel"))
+	control.set_meta("lift_to", 1.0 if on else 0.0)
+	_moving[control.get_instance_id()] = control
 	if on:
 		_pulse(0.1, 0.01)
+		if _since_hover_sound >= HOVER_SOUND_GAP:
+			_since_hover_sound = 0.0
+			_sound("hover")
+		if control.has_meta("preview"):
+			_start_pop(control)
+	elif control.has_meta("preview") and _pop_key == control.get_meta("preview"):
+		_end_pop()
 
 
-# A press flashes the button for a moment, so you see it went in.
-func _flash(control: Control) -> void:
+# --- Feel -------------------------------------------------------------------------------
+# A button eases between resting, lifted (pointed at: lighter, a little
+# bigger, a shadow under it) and pushed (trigger down: smaller, the press
+# colour, no shadow). Only buttons on the move are touched, and their panel
+# is drawn again only on those frames, so a still window costs nothing.
+
+func _push(control: Control, on: bool) -> void:
 	if control == null or not is_instance_valid(control) or not control.has_meta("style"):
 		return
+	control.set_meta("push_to", 1.0 if on else 0.0)
+	_moving[control.get_instance_id()] = control
+
+
+func _move_buttons(delta: float) -> void:
+	var touched := {}
+	for id in _moving.keys():
+		var held = _moving[id]
+		if not is_instance_valid(held):
+			_moving.erase(id)  # its window was drawn again
+			continue
+		var control: Control = held
+		var lift := move_toward(float(control.get_meta("lift", 0.0)), float(control.get_meta("lift_to", 0.0)), delta / LIFT_SECONDS)
+		var push := move_toward(float(control.get_meta("push", 0.0)), float(control.get_meta("push_to", 0.0)), delta / PUSH_SECONDS)
+		control.set_meta("lift", lift)
+		control.set_meta("push", push)
+		_show_feel(control, lift, push)
+		touched[control.get_meta("panel")] = true
+		if is_equal_approx(lift, float(control.get_meta("lift_to", 0.0))) and is_equal_approx(push, float(control.get_meta("push_to", 0.0))):
+			_moving.erase(id)
+	for id_panel in touched:
+		_redraw(id_panel)
+
+
+func _show_feel(control: Control, lift: float, push: float) -> void:
 	var style := control.get_meta("style") as StyleBoxFlat
+	var rest: Color = control.get_meta("color")
+	var lifted: Color = control.get_meta("hover", rest)
+	var eased := ease(lift, 0.5)  # quick out, soft landing
+	style.bg_color = rest.lerp(lifted, eased).lerp(_theme_color("press"), push * 0.7)
+	style.set_expand_margin_all(LIFT_PX * eased - PUSH_PX * push)
+	style.shadow_size = int(round(SHADOW_PX * eased * (1.0 - push)))
+	style.shadow_offset = Vector2(0, style.shadow_size * 0.5)
+	style.shadow_color = Color(0, 0, 0, 0.4)
+
+
+# Windows grow in from a little smaller and fade out, so opening and closing
+# is seen and not a jump. The window's data changes at once; only its look
+# catches up.
+func _start_window_motion(id_panel: String, opening: bool) -> void:
+	if not _holders.has(id_panel):
+		return
+	_windows_moving[id_panel] = {"t": 0.0, "open": opening}
+	_show_window_motion(id_panel, 0.0, opening)
+
+
+func _move_windows(delta: float) -> void:
+	for id_panel in _windows_moving.keys():
+		var motion: Dictionary = _windows_moving[id_panel]
+		motion["t"] += delta
+		var seconds := OPEN_SECONDS if motion["open"] else CLOSE_SECONDS
+		var t := clampf(motion["t"] / seconds, 0.0, 1.0)
+		_show_window_motion(id_panel, t, motion["open"])
+		if t >= 1.0:
+			_windows_moving.erase(id_panel)
+			if not motion["open"] and _holders.has(id_panel):
+				var index := _index_of(id_panel)
+				_holders[id_panel].visible = index != -1 and panels[index]["visible"]
+
+
+func _show_window_motion(id_panel: String, t: float, opening: bool) -> void:
+	if not _holders.has(id_panel):
+		return
+	var holder: Node3D = _holders[id_panel]
+	var screen := holder.get_node_or_null("Screen") as MeshInstance3D
+	var amount := ease(t, 0.4) if opening else 1.0 - t  # how open it looks, 0 to 1
+	var size := lerpf(OPEN_FROM if opening else 0.94, 1.0, amount)
+	holder.scale = Vector3.ONE * size
+	if screen and screen.material_override:
+		(screen.material_override as StandardMaterial3D).albedo_color = Color(1, 1, 1, amount)
+
+
+# --- Sounds -----------------------------------------------------------------------------
+# Small sounds made here once (no files): a soft tick on hover, a low thock
+# going down, a click coming up, a rising and falling sweep for windows, a
+# tiny tick for each slider step. They play through audio.gd on its UI bus
+# (the Menus volume in Settings), at the dot when there is one.
+
+func _make_sounds() -> void:
+	_sounds = {
+		"hover": _tone(0.012, 3200.0, 3000.0, 0.35, 0.10, 0.22),
+		"down": _tone(0.030, 520.0, 360.0, 0.25, 0.25, 0.45),
+		"click": _tone(0.035, 1500.0, 1100.0, 0.22, 0.35, 0.55),
+		"toggle": _tone(0.050, 900.0, 1400.0, 0.30, 0.15, 0.45),
+		"open": _tone(0.090, 380.0, 760.0, 0.55, 0.05, 0.32),
+		"close": _tone(0.080, 700.0, 340.0, 0.50, 0.05, 0.28),
+		"step": _tone(0.008, 2400.0, 2400.0, 0.40, 0.05, 0.22),
+	}
+
+
+# A short sweep from f0 to f1 Hz that dies away (decay: the part of its
+# length it takes to fall to a third), with a little noise for grit.
+func _tone(seconds: float, f0: float, f1: float, decay: float, noise: float, volume: float) -> AudioStreamWAV:
+	var count := int(seconds * SOUND_RATE)
+	var data := PackedByteArray()
+	data.resize(count * 2)
+	var phase := 0.0
+	var rng := RandomNumberGenerator.new()
+	rng.seed = int(f0 * 7.0 + f1)
+	for i in count:
+		var t := float(i) / count
+		phase += TAU * lerpf(f0, f1, t) / SOUND_RATE
+		var attack := minf(1.0, i / (0.002 * SOUND_RATE))
+		var envelope := attack * exp(-t / maxf(decay, 0.01))
+		var sample := (sin(phase) * (1.0 - noise) + rng.randf_range(-1.0, 1.0) * noise) * envelope * volume
+		data.encode_s16(i * 2, int(clampf(sample, -1.0, 1.0) * 32767.0))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = SOUND_RATE
+	wav.data = data
+	return wav
+
+
+func sound_names() -> Array:
+	return _sounds.keys()
+
+
+func _sound(sound_name: String) -> void:
+	var audio: SlopitectModule = _lib.module("audio") if _lib else ctx["modules"].module("audio")
+	if audio == null or not _sounds.has(sound_name):
+		return
+	if _cursor and _cursor.visible:
+		audio.call("play_at", _sounds[sound_name], _cursor.global_position, {"bus": "ui", "unit_size": 1.0})
+	else:
+		audio.call("play_2d", _sounds[sound_name], "ui")
+
+
+# --- Previews ---------------------------------------------------------------------------
+# A button with "preview": {"module", "id"} shows a 3D picture of what it
+# stands for. The module draws nothing: its preview(id) returns a Node3D
+# (a model, a prefab, a ball with a texture on it), and that node is shown
+# here once in a small view of its own to make the picture, kept for the
+# session, then kept ready to lift out when you point at the tile (one
+# model at a time, and only while pointed at). A node with the meta "still"
+# false is only lifted out: its tile keeps its "image".
+
+func _preview_key(preview: Dictionary) -> String:
+	return "%s/%s" % [preview["module"], preview["id"]]
+
+
+# The node a module gives for a preview, or null.
+func _preview_node(key: String) -> Node3D:
+	if _preview_models.has(key):
+		var kept = _preview_models[key]
+		_preview_models.erase(key)
+		if is_instance_valid(kept):
+			return kept as Node3D
+	var module_name := key.get_slice("/", 0)
+	var owner_module: SlopitectModule = _lib.module(module_name) if _lib else ctx["modules"].module(module_name)
+	if owner_module == null or not owner_module.has_method("preview"):
+		return null
+	var node = owner_module.call("preview", key.substr(module_name.length() + 1))
+	return node as Node3D if node is Node3D else null
+
+
+func _keep_preview_model(key: String, node: Node3D) -> void:
+	if node == null or not is_instance_valid(node):
+		return
+	if node.get_parent():
+		node.get_parent().remove_child(node)
+	node.transform = Transform3D.IDENTITY
+	_preview_models.erase(key)
+	_preview_models[key] = node
+	while _preview_models.size() > PREVIEW_KEEP:
+		var oldest: String = _preview_models.keys()[0]
+		_preview_models[oldest].queue_free()
+		_preview_models.erase(oldest)
+
+
+func _queue_preview(key: String) -> void:
+	if _previews.has(key) or key in _preview_queue:
+		return
+	_preview_queue.append(key)
+	if not _drawing_preview:
+		_draw_previews.call_deferred()
+
+
+func _draw_previews() -> void:
+	if _drawing_preview:
+		return
+	_drawing_preview = true
+	while not _preview_queue.is_empty() and is_inside_tree():
+		var key: String = _preview_queue.pop_front()
+		_previews[key] = await _draw_preview(key)
+		if _previews[key] != null:
+			_show_preview(key)
+	_drawing_preview = false
+
+
+# The model's box: every mesh under it, in its own space.
+func _model_box(root: Node3D) -> AABB:
+	var box := AABB()
+	var first := true
+	var meshes: Array = root.find_children("*", "MeshInstance3D", true, false)
+	if root is MeshInstance3D:
+		meshes.push_front(root)
+	for mesh: MeshInstance3D in meshes:
+		var at := Transform3D.IDENTITY
+		var node: Node = mesh if mesh != root else null
+		while node != null and node != root:
+			if node is Node3D:
+				at = (node as Node3D).transform * at
+			node = node.get_parent()
+		var part := at * mesh.get_aabb()
+		box = part if first else box.merge(part)
+		first = false
+	return box
+
+
+func _draw_preview(key: String) -> ImageTexture:
+	var node := _preview_node(key)
+	if node == null:
+		return null
+	if not node.get_meta("still", true):
+		_keep_preview_model(key, node)
+		return null
+	var view := SubViewport.new()
+	view.size = Vector2i(PREVIEW_PX, PREVIEW_PX)
+	view.own_world_3d = true
+	view.transparent_bg = true
+	view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	add_child(view)
+	view.add_child(node)
+	var box := _model_box(node)
+	var light := DirectionalLight3D.new()
+	light.rotation_degrees = Vector3(-45, -35, 0)
+	view.add_child(light)
+	var environment := WorldEnvironment.new()
+	environment.environment = Environment.new()
+	environment.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	environment.environment.ambient_light_color = Color(0.6, 0.63, 0.7)
+	view.add_child(environment)
+	var camera := Camera3D.new()
+	camera.fov = 35.0
+	var centre := box.get_center()
+	var radius := maxf(box.size.length() / 2.0, 0.02)
+	var distance := radius / sin(deg_to_rad(camera.fov / 2.0)) * 1.05
+	view.add_child(camera)
+	camera.look_at_from_position(centre + Vector3(0.55, 0.5, 1.0).normalized() * distance, centre)
+	camera.current = true
+	view.render_target_update_mode = SubViewport.UPDATE_ONCE
+	await RenderingServer.frame_post_draw
+	var image := view.get_texture().get_image() if is_instance_valid(view) else null
+	_keep_preview_model(key, node)
+	if is_instance_valid(view):
+		view.queue_free()
+	if image == null or image.is_empty() or image.is_invisible():
+		return null  # no renderer (headless), or nothing came out
+	return ImageTexture.create_from_image(image)
+
+
+# A preview's picture is ready: every button showing it gets it, without
+# building their windows again.
+func _show_preview(key: String) -> void:
+	for id_panel in _views:
+		var changed := false
+		for control in _views[id_panel]["pointables"]:
+			if is_instance_valid(control) and control.get_meta("preview", "") == key:
+				var picture := _picture_of(control)
+				if picture:
+					picture.texture = _previews[key]
+					changed = true
+		if changed:
+			_redraw(id_panel)
+
+
+func preview_ready(module_name: String, id: String) -> bool:
+	return _previews.get("%s/%s" % [module_name, id]) != null
+
+
+# A preview changed (a prefab saved again, a model downloaded): its picture
+# and model are made again the next time it's shown.
+func reload_preview(module_name: String, id: String) -> void:
+	var key := "%s/%s" % [module_name, id]
+	_previews.erase(key)
+	if _preview_models.has(key):
+		_preview_models[key].queue_free()
+		_preview_models.erase(key)
+	for id_panel in _views:
+		for control in _views[id_panel]["pointables"]:
+			if is_instance_valid(control) and control.get_meta("preview", "") == key:
+				_queue_preview(key)
+				return
+
+
+# Pointing at a preview tile lifts its model out: it grows from the tile to
+# float in front of it, spinning slowly with a little bob, and sinks back
+# when you point away.
+func _start_pop(control: Control) -> void:
+	var key: String = control.get_meta("preview")
+	if _pop_key == key and _pop != null and not _pop_leaving:
+		return
+	_drop_pop()
 	var id_panel: String = control.get_meta("panel")
-	style.bg_color = _theme_color("press")
-	_redraw(id_panel)
-	var id := control.get_instance_id()  # the press may redraw the panel, so not the control itself
-	get_tree().create_timer(PRESS_SECONDS).timeout.connect(func():
-		var still := instance_from_id(id) as Control
-		if still and is_instance_valid(still):
-			style.bg_color = still.get_meta("hover", still.get_meta("color")) if still == _hovered else still.get_meta("color")
-			_redraw(id_panel))
+	if not _holders.has(id_panel) or not _views.has(id_panel):
+		return
+	var model := _preview_node(key)
+	if model == null:
+		return
+	var screen := _holders[id_panel].get_node_or_null("Screen") as Node3D
+	if screen == null:
+		return
+	var view: Dictionary = _views[id_panel]
+	var scale: float = panels[_index_of(id_panel)]["scale"]
+	var rect := control.get_global_rect()
+	var px: Vector2 = view["px"]
+	var centre := rect.get_center()
+	_pop = Node3D.new()
+	_pop.name = "Preview"
+	screen.add_child(_pop)
+	_pop.position = Vector3((centre.x - px.x / 2.0) / PX_PER_M * scale, (px.y / 2.0 - centre.y) / PX_PER_M * scale, POP_OUT * scale)
+	var spinner := Node3D.new()
+	spinner.name = "Spin"
+	_pop.add_child(spinner)
+	spinner.add_child(model)
+	var box := _model_box(model)
+	var radius := maxf(box.size.length() / 2.0, 0.001)
+	var wanted := minf(rect.size.x, rect.size.y) / PX_PER_M * scale * POP_FILL
+	var fit := wanted / radius
+	model.scale = Vector3.ONE * fit
+	model.position = -box.get_center() * fit
+	for mesh: GeometryInstance3D in model.find_children("*", "GeometryInstance3D", true, false):
+		mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_pop.scale = Vector3.ONE * 0.01
+	_pop_key = key
+	_pop_t = 0.0
+	_pop_leaving = false
+
+
+func _end_pop() -> void:
+	if _pop != null and not _pop_leaving:
+		_pop_leaving = true
+		_pop_t = minf(_pop_t, POP_SECONDS)
+
+
+# Puts the lifted model back (kept for the next hover) at once.
+func _drop_pop() -> void:
+	if _pop == null:
+		return
+	if is_instance_valid(_pop):
+		var spinner := _pop.get_node_or_null("Spin")
+		if spinner and spinner.get_child_count() > 0:
+			var model := spinner.get_child(0) as Node3D
+			model.scale = Vector3.ONE
+			_keep_preview_model(_pop_key, model)
+		_pop.queue_free()
+	_pop = null
+	_pop_key = ""
+	_pop_leaving = false
+
+
+func _move_pop(delta: float) -> void:
+	if not is_instance_valid(_pop):
+		_pop = null
+		_pop_key = ""
+		return
+	if _pop_leaving:
+		_pop_t -= delta
+		if _pop_t <= 0.0:
+			_drop_pop()
+			return
+	else:
+		_pop_t += delta
+	var grow := clampf(_pop_t / POP_SECONDS, 0.0, 1.0)
+	# Out with a small overshoot, as if it sprang from the tile.
+	var size := grow if _pop_leaving else grow * (1.0 + 0.12 * sin(grow * PI))
+	_pop.scale = Vector3.ONE * maxf(0.01, size)
+	var spinner := _pop.get_node_or_null("Spin") as Node3D
+	if spinner:
+		spinner.rotate_y(POP_SPIN * delta)
+		spinner.position.y = sin(Time.get_ticks_msec() / 1000.0 * 2.5) * POP_BOB
+
+
+func popped() -> String:
+	return _pop_key if _pop != null and not _pop_leaving else ""
 
 
 # --- Defaults and saving -----------------------------------------------------------------
 
 func _defaults() -> Array:
-	var spawn_buttons := []
+	var shapes := []
 	for shape in ["box", "sphere", "cylinder", "capsule"]:
-		spawn_buttons.append({
-			"type": "button", "id": "spawn_" + shape, "label": shape.capitalize(),
+		shapes.append({
+			"type": "button", "id": "spawn_" + shape, "label": shape.capitalize(), "size": [HOME_CELL.x, 0.06],
 			"action": {"cmd": "spawn", "shape": shape, "position": "in_front", "scale": [0.3, 0.3, 0.3]},
 		})
-	var bar_buttons := spawn_buttons.duplicate(true)
-	bar_buttons.append({"type": "button", "id": "list", "label": "List objects", "action": {"cmd": "list"}})
-	return [
-		{
-			# The Menu: the launcher's tiles (every module's window) above the
-			# shapes you can add.
-			"id_panel": "bar", "title": "Menu", "place": "front", "distance": 0.6, "height": -0.25,
-			"toggle": "left_menu", "chrome": true, "apps": true, "size": [0.9, 0.11],
-			"layout": "grid", "columns": 6, "cell": [0.14, 0.07], "elements": bar_buttons,
-		},
-		{
-			"id_panel": "wrist", "title": "Wrist", "place": "wrist", "visible": true, "size": [0.21, 0.065],
-			"layout": "grid", "columns": 3, "cell": [0.06, 0.025], "elements": spawn_buttons,
-		},
-		_chat_panel(),
-	]
+	return [_home_panel(shapes), _chat_panel()]
+
+
+# Home: the one launcher. A sidebar of sections (World, Create, Play,
+# Agent, Me, Other: whichever have tiles) and the tiles of the one you're
+# on; Create also has the plain shapes to add. The left home button opens
+# it (pause.gd opens it on World, where saving and loading are).
+func _home_panel(shapes: Array) -> Dictionary:
+	return {
+		"id_panel": HOME, "title": "Home", "place": "front", "distance": 0.6, "height": -0.2,
+		"toggle": "left_menu", "chrome": true, "apps": true, "sidebar": true, "pages": GROUPS.duplicate(), "page": GROUPS[0],
+		"layout": "column", "elements": [
+			{"type": "text", "id": "shapes_title", "page": "Create", "text": "Add a shape", "width": HOME_COLUMNS * HOME_CELL.x, "font_size": 26, "color": "muted"},
+			{"type": "row", "id": "shapes", "page": "Create", "children": shapes},
+		],
+	}
 
 
 # The agent's chat window: what it's doing at the top, the line you're typing
@@ -2912,7 +3516,7 @@ func _chat_panel() -> Dictionary:
 			"action": {"cmd": "agent_ask", "prompt": "{input:line}"}, "clear_input": "line"},
 	])
 	return {"id_panel": "chat", "title": "Agent", "place": "front", "distance": 0.55, "height": -0.35,
-		"toggle": "left_y", "chrome": true, "menu": "Chat", "size": [width + 0.06, 0.6], "elements": elements}
+		"toggle": "left_y", "chrome": true, "menu": "Chat", "group": "agent", "size": [width + 0.06, 0.6], "elements": elements}
 
 
 func _checked_defaults() -> Array:
@@ -2926,7 +3530,6 @@ func _load() -> void:
 	var checked_defaults := _checked_defaults()
 	if not FileAccess.file_exists(SAVE_PATH):
 		panels = checked_defaults
-		_bring_over_old_menu()
 		print("Slopitect ui: no saved panels, using the default %d" % panels.size())
 		return
 	var json := JSON.new()
@@ -2951,6 +3554,7 @@ func _load() -> void:
 			loaded.append(checked["panel"])
 		if problem.is_empty():
 			panels = loaded
+			_bring_in_home(checked_defaults)
 			for panel in panels:
 				if not panel["keep_place"]:
 					_unpin_place(panel)  # only pinned windows stay where you put them
@@ -2963,40 +3567,24 @@ func _load() -> void:
 	panels = checked_defaults
 
 
-# The menu module saved its buttons in menu.json. The first time the panels
-# start, those buttons move onto the bar and wrist panels, so nothing you
-# added is lost; menu.json is then renamed so it's only read once.
-func _bring_over_old_menu() -> void:
-	if not FileAccess.file_exists(OLD_MENU_PATH):
-		return
-	var json := JSON.new()
-	if json.parse(FileAccess.get_file_as_string(OLD_MENU_PATH)) != OK or typeof(json.data) != TYPE_ARRAY:
-		push_error("Slopitect ui: %s isn't a list of buttons; left it as it is" % OLD_MENU_PATH)
-		return
-	var moved := {"bar": [], "wrist": []}
-	for item in json.data:
-		if typeof(item) != TYPE_DICTIONARY:
-			continue
-		for place in moved:
-			if place in item.get("places", ["bar", "wrist"]):
-				moved[place].append({"type": "button", "id": item.get("id_button"), "label": item.get("label"), "action": item.get("action")})
-	for place in moved:
-		var index := _index_of(place)
-		var merged: Dictionary = panels[index].duplicate(true)
-		merged["elements"] = moved[place]
-		var checked := _check_panel(merged, false, false)
-		if checked.has("error"):
-			push_error("Slopitect ui: couldn't bring the old menu's %s buttons over (%s); using the defaults there" % [place, checked["error"]])
-			continue
-		panels[index] = checked["panel"]
-	DirAccess.rename_absolute(OLD_MENU_PATH, OLD_MENU_PATH + ".moved")
-	print("Slopitect ui: brought %d bar and %d wrist buttons over from %s" % [moved["bar"].size(), moved["wrist"].size(), OLD_MENU_PATH])
-	_save()
+# Windows saved before Home: Home is added, and the old Menu bar stays (with
+# anything you put on it) as a plain window with a tile under Other, no
+# longer the launcher or on the left home button. The old wrist panel was
+# already hidden by the hand menu; it's left as it is.
+func _bring_in_home(checked_defaults: Array) -> void:
+	if _index_of(HOME) == -1 and panels.size() < MAX_PANELS:
+		for panel in checked_defaults:
+			if panel["id_panel"] == HOME:
+				panels.append(panel)
+	var bar := _index_of(OLD_BAR)
+	if bar != -1 and panels[bar]["apps"]:
+		panels[bar]["apps"] = false
+		panels[bar]["toggle"] = ""
+		if panels[bar]["menu"].is_empty():
+			panels[bar]["menu"] = "Old menu"
+		_save()
 
 
-# Writing the file is slow on the headset, and a burst of changes (start-up,
-# a module building its window) used to write it once per change; now it's
-# written once, at the end of the frame, however many things changed.
 func _save() -> void:
 	if _save_queued:
 		return

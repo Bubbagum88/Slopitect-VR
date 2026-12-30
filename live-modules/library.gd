@@ -9,11 +9,14 @@ extends SlopitectModule
 #   one: assets.gd downloads it (once) and it's placed in front of you.
 # - Prefabs: the sets of shapes and models saved with prefabs_save
 #   (prefabs.gd). Press one to place a copy in front of you.
-# Each tab is a grid of 12 with Prev / Next and a category button. The
-# pictures are Poly Haven's own small thumbnails (128 px, renders of each
-# model), and for a prefab a picture drawn here once from what it holds;
-# both are kept in the Slopitect folder's library/ and only the tab you're
-# on is drawn, so a page costs a dozen small pictures on the Quest 1.
+# Each tab is a grid of 12 with Prev / Next and a row of category chips.
+# Every tile is a 3D preview (vrui's "preview"; preview(id) gives the node):
+# a texture on a ball, a downloaded model or a prefab as it is, drawn once
+# into the tile and lifted out, spinning, when you point at it. A model not
+# downloaded yet shows Poly Haven's own small thumbnail (128 px, kept in the
+# Slopitect folder's library/) and lifts out as a card with that picture.
+# Only the tab you're on is drawn, so a page costs a dozen small pictures on
+# the Quest 1.
 #
 # It keeps nothing but those pictures and Poly Haven's lists (fetched once a
 # day): downloading is net.gd's (only the hosts allowed on the PC; the
@@ -21,15 +24,16 @@ extends SlopitectModule
 # assets.gd's, textures.gd's and prefabs.gd's. A tab whose module isn't
 # loaded says so.
 #
-# The hand menu gets a button for each tab (hand_info()); a button opens the
-# window on its tab, and closes it when it's already showing that tab.
+# The hand menu gets a Library button (hand_info()) and Home a tile in its
+# Create section (menu_info()).
 
 const PANEL := "library"
 const PAGES := ["Textures", "Assets", "Prefabs"]
 const KEYS := {"Textures": "t", "Assets": "a", "Prefabs": "p"}
 const COLUMNS := 4
 const PER_PAGE := 12
-const TILE := [0.11, 0.115]
+const TILE := [0.13, 0.13]
+const CHIPS := 5  # category chips: All and the four biggest
 const NAV_BUTTON := [0.1, 0.05]
 const INFO_WIDTH := 0.14
 const LIST_URL := "https://api.polyhaven.com/assets?t=%s"
@@ -41,7 +45,6 @@ const LIST_KEEP_SECONDS := 24 * 3600
 const TEXTURE_RES := "1k"  # kind to the Quest 1
 const MAX_CATEGORIES := 10  # the biggest, for the category button
 const THUMBS_AT_ONCE := 2
-const PREFAB_PX := 160
 const CHECK_SECONDS := 0.5
 const PLACE_DISTANCE := 1.5  # metres in front of you
 
@@ -57,8 +60,7 @@ var _thumbs_running := 0
 var _thumb_failed := {}  # path -> true, not tried again this session
 var _textures_busy := {}  # id -> true while downloading
 var _place_when_done := {}  # model id -> true: place it when assets.gd has it
-var _prefab_queue: Array = []  # prefab names waiting for their picture
-var _drawing_prefab := false
+var _preview_seen := {}  # preview id -> what it was made from (a prefab's save time, a model downloaded or not)
 var _shown_page := ""  # the tab the window showed at the last check
 var _since_check := 0.0
 
@@ -81,16 +83,12 @@ func _exit_tree() -> void:
 
 
 func menu_info() -> Dictionary:
-	return {"id": "library", "label": "Library", "order": 30, "action": {"cmd": "library_do", "act": "toggle"}}
+	return {"id": "library", "label": "Library", "order": 30, "group": "create", "action": {"cmd": "library_do", "act": "toggle"}}
 
 
-# A button on the hand menu for each tab.
-func hand_info() -> Array:
-	var out := []
-	for i in PAGES.size():
-		out.append({"id": "library_" + KEYS[PAGES[i]], "label": PAGES[i], "order": 50 + i,
-			"action": {"cmd": "library_do", "act": "toggle", "tab": PAGES[i]}})
-	return out
+# One button on the hand menu: the window on the tab it was last on.
+func hand_info() -> Dictionary:
+	return {"id": "library", "label": "Library", "order": 20, "action": {"cmd": "library_do", "act": "toggle"}}
 
 
 # A tab pressed in the window: fill it (its list may not be fetched yet).
@@ -124,8 +122,7 @@ func _has(module_name: String) -> bool:
 
 
 func _ui() -> SlopitectModule:
-	var ui: SlopitectModule = ctx["modules"].module("vrui")
-	return ui if ui != null else ctx["modules"].module("ui")
+	return ctx["modules"].module("vrui")
 
 
 func _panel() -> Dictionary:
@@ -166,9 +163,9 @@ func _do(request: Dictionary) -> Dictionary:
 				return {"ok": false, "error": "\"page\" needs a tab"}
 			var to = request.get("page")
 			var pages := _page_count(tab)
-			if to == "next":
+			if typeof(to) == TYPE_STRING and to == "next":
 				_page[tab] = (_page[tab] + 1) % pages
-			elif to == "prev":
+			elif typeof(to) == TYPE_STRING and to == "prev":
 				_page[tab] = (_page[tab] - 1 + pages) % pages
 			elif typeof(to) in [TYPE_INT, TYPE_FLOAT] and to >= 1 and to <= pages:
 				_page[tab] = int(to) - 1
@@ -268,7 +265,7 @@ func _items(tab: String) -> Array:
 		var label := id
 		if tab != "Prefabs":
 			label = str(_lists[_list_name(tab)][id].get("name", id))
-		out.append({"id": id, "label": label.left(40), "image": _thumb_path(tab, id)})
+		out.append({"id": id, "label": label.left(40), "image": _thumb_path(tab, id) if tab != "Prefabs" else ""})
 	return out
 
 
@@ -352,20 +349,34 @@ func _tab_elements(tab: String) -> Array:
 		{"type": "text", "id": key + "_info", "text": info, "width": INFO_WIDTH, "font_size": 26, "align": "center", "color": "muted"},
 		{"type": "button", "id": key + "_next", "label": "Next >", "size": NAV_BUTTON, "action": {"cmd": "library_do", "act": "page", "tab": tab, "page": "next"}},
 	]
+	var chips := []
 	if tab != "Prefabs":
-		var category: String = _category[tab]
-		top.append({"type": "button", "id": key + "_cat", "label": "All" if category.is_empty() else category.capitalize(), "size": NAV_BUTTON,
-			"color": "accent", "action": {"cmd": "library_do", "act": "category", "tab": tab}})
+		# The biggest categories as chips; the one you're on is lit.
+		var categories := _categories(tab).slice(0, CHIPS)
+		if not _category[tab] in categories:
+			categories[-1] = _category[tab]
+		for c in categories.size():
+			var category: String = categories[c]
+			chips.append({"type": "button", "id": "%s_c%d" % [key, c], "label": ("All" if category.is_empty() else category.capitalize()).left(40),
+				"size": [(COLUMNS * TILE[0] + (COLUMNS - 1) * 0.01 - (CHIPS - 1) * 0.01) / CHIPS, 0.045],
+				"color": "accent" if category == _category[tab] else "button",
+				"action": {"cmd": "library_do", "act": "category", "tab": tab, "category": category}})
 	var tiles := []
 	var items := _items(tab)
 	for i in items.size():
 		var item: Dictionary = items[i]
-		var tile := {"type": "button", "id": "%s_i%d" % [key, i], "label": item["label"], "size": TILE, "image": item["image"],
+		var tile := {"type": "button", "id": "%s_i%d" % [key, i], "label": item["label"], "size": TILE,
+			"preview": {"module": String(name), "id": "%s_%s" % [key, item["id"]]},
 			"action": {"cmd": "library_do", "act": "pick", "tab": tab, "id": item["id"]}}
+		if tab != "Prefabs":
+			tile["image"] = item["image"]  # until (or instead of) its 3D picture
 		if _have(tab, item["id"]):
 			tile["color"] = "ok"  # already on the headset
 		tiles.append(tile)
+		_check_preview(tab, item["id"])
 	var out := [{"type": "row", "id": key + "_top", "page": tab, "children": top}]
+	if not chips.is_empty():
+		out.append({"type": "row", "id": key + "_chips", "page": tab, "children": chips})
 	if tiles.is_empty():
 		out.append({"type": "text", "id": key + "_empty", "page": tab, "width": COLUMNS * TILE[0], "font_size": 26, "color": "muted",
 			"text": "No prefabs yet: ask the agent to save some with prefabs_save." if tab == "Prefabs" else "Nothing here yet."})
@@ -440,12 +451,7 @@ func _fetch_thumbs(tab: String) -> void:
 		if _thumb_failed.has(path):
 			continue
 		if tab == "Prefabs":
-			var saved := FileAccess.get_modified_time("%s/prefabs/%s.json" % [_home, item["id"]])
-			if FileAccess.file_exists(path) and FileAccess.get_modified_time(path) >= saved:
-				continue
-			if not item["id"] in _prefab_queue:
-				_prefab_queue.append(item["id"])
-			continue
+			continue  # drawn from the prefab itself (preview)
 		if FileAccess.file_exists(path):
 			continue
 		var url := THUMB_URL % item["id"]
@@ -457,7 +463,6 @@ func _fetch_thumbs(tab: String) -> void:
 	if _status.begins_with("Pictures need"):
 		_say("")  # cdn.polyhaven.com is allowed now
 	_next_thumbs()
-	_next_prefab_picture()
 
 
 func _next_thumbs() -> void:
@@ -482,6 +487,10 @@ func _picture_ready(path: String) -> void:
 	var ui := _ui()
 	if ui != null and ui.has_method("reload_image"):
 		ui.call("reload_image", path)
+	# A texture's ball and a model's card are made from the thumbnail too.
+	var file := path.get_file().get_basename()
+	if ui != null and ui.has_method("reload_preview") and file.length() > 2:
+		ui.call("reload_preview", String(name), file)
 
 
 func _texture_file(id: String) -> String:
@@ -618,41 +627,74 @@ func _in_front() -> Array:
 	return [snappedf(at.x, 0.01), 0.0, snappedf(at.z, 0.01)]
 
 
-# --- Prefab pictures ---------------------------------------------------------------------------
-# Drawn once, the first time a prefab is shown, in a small 3D view of its
-# own: its shapes as they are saved (shape, colour, place) and its models
-# when they're on the headset, seen from above and to the front. Kept as
-# library/thumbs/p_NAME.png and drawn again only when the prefab is saved
-# again (its file is newer).
+# --- Previews ----------------------------------------------------------------------------------
+# vrui draws a tile's 3D picture and lifts its model out from the node given
+# here (preview(id), id = "t_ID", "a_ID" or "p_NAME"); this draws nothing.
+# A texture is a ball wearing it (the downloaded texture, or its thumbnail
+# until then); a model on the headset is the model; one that isn't is a
+# card with its thumbnail ("still" false: its tile keeps the thumbnail); a
+# prefab is its shapes and models as saved.
 
-func _next_prefab_picture() -> void:
-	if _drawing_prefab or _prefab_queue.is_empty():
-		return
-	_drawing_prefab = true
-	var id: String = _prefab_queue.pop_front()
-	var path := _thumb_path("Prefabs", id)
-	var problem := await _draw_prefab(id, path)
-	if problem.is_empty():
-		_picture_ready(path)
-	else:
-		_thumb_failed[path] = true
-		push_error("Slopitect library: prefab %s's picture: %s" % [id, problem])
-	_drawing_prefab = false
-	_next_prefab_picture()
+func preview(id: String) -> Node3D:
+	if id.length() < 3 or id[1] != "_":
+		return null
+	var item := id.substr(2)
+	if not _good_id(item):
+		return null
+	match id[0]:
+		"t":
+			var texture := _texture_of(_texture_file(item) if FileAccess.file_exists(_texture_file(item)) else _thumb_path("Textures", item))
+			if texture == null:
+				return null
+			var ball := MeshInstance3D.new()
+			var sphere := SphereMesh.new()
+			sphere.radial_segments = 32
+			sphere.rings = 16
+			ball.mesh = sphere
+			var material := StandardMaterial3D.new()
+			material.albedo_texture = texture
+			material.uv1_scale = Vector3(2, 1, 1)
+			ball.material_override = material
+			return ball
+		"a":
+			if _have("Assets", item):
+				return _model_node({"id": item})
+			var thumb := _texture_of(_thumb_path("Assets", item))
+			if thumb == null:
+				return null
+			var card := MeshInstance3D.new()
+			var quad := QuadMesh.new()
+			quad.size = Vector2(1, 1)
+			card.mesh = quad
+			var flat := StandardMaterial3D.new()
+			flat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			flat.cull_mode = BaseMaterial3D.CULL_DISABLED
+			flat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+			flat.albedo_texture = thumb
+			card.material_override = flat
+			card.set_meta("still", false)
+			return card
+		"p":
+			return _prefab_node(item)
+	return null
 
 
-func _draw_prefab(id: String, path: String) -> String:
-	var data = JSON.parse_string(FileAccess.get_file_as_string("%s/prefabs/%s.json" % [_home, id]))
+func _texture_of(path: String) -> ImageTexture:
+	if not FileAccess.file_exists(path):
+		return null
+	var image := Image.load_from_file(path)
+	if image == null or image.is_empty():
+		return null
+	if image.get_width() > 512:
+		image.resize(512, 512 * image.get_height() / image.get_width())
+	return ImageTexture.create_from_image(image)
+
+
+func _prefab_node(id: String) -> Node3D:
+	var data = JSON.parse_string(FileAccess.get_file_as_string("%s/prefabs/%s.json" % [_home, id])) if FileAccess.file_exists("%s/prefabs/%s.json" % [_home, id]) else null
 	if typeof(data) != TYPE_DICTIONARY:
-		return "prefabs/%s.json isn't readable" % id
-	var view := SubViewport.new()
-	view.size = Vector2i(PREFAB_PX, PREFAB_PX)
-	view.own_world_3d = true
-	view.transparent_bg = true
-	view.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	add_child(view)
+		return null
 	var things := Node3D.new()
-	view.add_child(things)
 	for shape in data.get("shapes", []):
 		if typeof(shape) == TYPE_DICTIONARY:
 			things.add_child(_shape_node(shape))
@@ -661,39 +703,22 @@ func _draw_prefab(id: String, path: String) -> String:
 			var node := _model_node(model)
 			if node != null:
 				things.add_child(node)
-	var box := AABB()
-	var first := true
-	for mesh: MeshInstance3D in things.find_children("*", "MeshInstance3D", true, false):
-		var world_box := _transform_in(mesh, things) * mesh.get_aabb()
-		box = world_box if first else box.merge(world_box)
-		first = false
-	if first:
-		view.queue_free()
-		return "it has nothing to draw"
-	var light := DirectionalLight3D.new()
-	light.rotation_degrees = Vector3(-50, -30, 0)
-	view.add_child(light)
-	var environment := WorldEnvironment.new()
-	environment.environment = Environment.new()
-	environment.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	environment.environment.ambient_light_color = Color(0.55, 0.58, 0.65)
-	view.add_child(environment)
-	var camera := Camera3D.new()
-	camera.fov = 40.0
-	var centre := box.get_center()
-	var radius := maxf(box.size.length() / 2.0, 0.05)
-	var distance := radius / sin(deg_to_rad(camera.fov / 2.0)) * 1.05
-	view.add_child(camera)
-	camera.look_at_from_position(centre + Vector3(0.6, 0.55, 1.0).normalized() * distance, centre)
-	camera.current = true
-	view.render_target_update_mode = SubViewport.UPDATE_ONCE
-	await RenderingServer.frame_post_draw
-	var image := view.get_texture().get_image()
-	view.queue_free()
-	if image == null or image.is_empty():
-		return "nothing came out of the drawing (no renderer, as when headless?)"
-	var saved := image.save_png(path)
-	return "" if saved == OK else "couldn't save %s (error %d)" % [path, saved]
+	if things.get_child_count() == 0:
+		things.free()
+		return null
+	return things
+
+
+# A tile's preview is made again when what it shows changed: a prefab saved
+# again, a model downloaded, a thumbnail arrived.
+func _check_preview(tab: String, id: String) -> void:
+	var key := "%s_%s" % [KEYS[tab], id]
+	var made_from = FileAccess.get_modified_time("%s/prefabs/%s.json" % [_home, id]) if tab == "Prefabs" else _have(tab, id)
+	if _preview_seen.has(key) and _preview_seen[key] != made_from:
+		var ui := _ui()
+		if ui != null and ui.has_method("reload_preview"):
+			ui.call("reload_preview", String(name), key)
+	_preview_seen[key] = made_from
 
 
 func _shape_node(shape: Dictionary) -> MeshInstance3D:
@@ -747,14 +772,3 @@ func _place(node: Node3D, data: Dictionary) -> void:
 				node.rotation_degrees = vector
 			"scale":
 				node.scale = vector
-
-
-# A node's transform relative to `root`, before either is in a tree.
-func _transform_in(node: Node3D, root: Node3D) -> Transform3D:
-	var out := Transform3D.IDENTITY
-	var at: Node = node
-	while at != null and at != root:
-		if at is Node3D:
-			out = (at as Node3D).transform * out
-		at = at.get_parent()
-	return out

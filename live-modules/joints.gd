@@ -95,7 +95,7 @@ func setup() -> String:
 # --- Hooks -------------------------------------------------------------------------
 
 func menu_info() -> Dictionary:
-	return {"id": "joints", "label": "Joints", "order": 40, "action": {"cmd": "joints_tool", "act": "open"}}
+	return {"id": "joints", "label": "Joints", "order": 40, "group": "create", "action": {"cmd": "joints_tool", "act": "open"}}
 
 
 func hand_info() -> Dictionary:
