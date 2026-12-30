@@ -196,7 +196,6 @@ const RANKS := [[97.0, "S"], [90.0, "A"], [80.0, "B"], [70.0, "C"], [60.0, "D"],
 const FIT_DEFAULTS := {"angle": 45.0, "grip": [0.0, -1.8, 4.8], "hold": 10.0}  # Touch: Chromium's WebXR grip is the aim turned up 45 degrees, 2.5 cm down; isaac saw the sabers too far forward on the headset, so 3 cm further back
 const FIT_ANGLE_RANGE := [-30.0, 90.0]
 const FIT_CM_MAX := 15.0
-const SONG_ROWS := 5
 const PANEL_LEFT := "rhythm_left"
 const PANEL_SCORES := "rhythm_scores"
 const PANELS := ["rhythm_left", "beatsaber", "rhythm_scores"]
@@ -599,11 +598,16 @@ func _show_windows(page := "") -> Dictionary:
 	var problem := _build(page, true)
 	if not problem.is_empty():
 		return {"ok": false, "error": problem}
+	_windows_up()
+	return {"ok": true, "shown": true}
+
+
+# The game's windows and the sign over them up, the menu music on.
+func _windows_up() -> void:
 	for id_panel in PANELS:
 		_run({"cmd": "ui_show", "id_panel": id_panel, "visible": true})
 	_sign_shown(true)
 	_menu_music()
-	return {"ok": true, "shown": true}
 
 
 func _hide_windows() -> void:
@@ -1079,10 +1083,7 @@ func _bring_back() -> void:
 	if not _has_ui() or not in_world() or not _run({"cmd": "ui_get", "id_panel": PANEL}).get("ok", false):
 		return
 	_build("Local")
-	for id_panel in PANELS:
-		_run({"cmd": "ui_show", "id_panel": id_panel, "visible": true})
-	_sign_shown(true)
-	_menu_music()
+	_windows_up()
 
 
 func _rebuild_if_open() -> void:
@@ -1153,11 +1154,17 @@ func _stop(_request: Dictionary) -> Dictionary:
 	_track.visible = false
 	set_process(false)
 	if was:
-		stopped.emit()
-		_bring_back()
-		if _projects() == null:
-			_hands_back()
+		_song_ended()
 	return {"ok": true}
+
+
+# A song stopped or finished: the windows come back, and without
+# projects.gd the hands' own style too.
+func _song_ended() -> void:
+	stopped.emit()
+	_bring_back()
+	if _projects() == null:
+		_hands_back()
 
 
 func _score(_request: Dictionary) -> Dictionary:
@@ -1211,9 +1218,7 @@ func _set_command(request: Dictionary) -> Dictionary:
 	game = changed
 	_menu_music()
 	if not game["trails"]:
-		for side in _trails:
-			_trails[side]["pts"].clear()
-			(_trails[side]["mesh"] as ImmediateMesh).clear_surfaces()
+		_clear_trails()
 	_save_settings()
 	if _lib:
 		_lib.touch(self)
@@ -1549,10 +1554,7 @@ func _calm_loop() -> AudioStreamWAV:
 		v = v / 6.0 * swell * swell
 		v += 0.35 * sin(TAU * bass[half] * t) * swell
 		data.encode_s16(i * 2, int(clampf(v * 0.5, -1.0, 1.0) * 30000.0))
-	var s := AudioStreamWAV.new()
-	s.format = AudioStreamWAV.FORMAT_16_BITS
-	s.mix_rate = rate
-	s.data = data
+	var s := _wav(data, rate)
 	s.loop_mode = AudioStreamWAV.LOOP_FORWARD
 	s.loop_begin = 0
 	s.loop_end = count
@@ -2007,7 +2009,7 @@ func _load_audio(path: String) -> AudioStream:
 # hand swinging down then up then down (so you never have to bring a saber
 # back without cutting); some diagonals and dots, a few notes for both
 # hands, and bombs where the free hand isn't. Seeded, so it's repeatable.
-func _generate(bpm: float, beats: int, difficulty: String, seed_value: int) -> Array:
+func _generate(_bpm: float, beats: int, difficulty: String, seed_value: int) -> Array:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = seed_value
 	var step: float = DIFF_STEP[difficulty]
@@ -2113,6 +2115,10 @@ func _clear() -> void:
 		p["node"].visible = false
 		_free_pops.append(p["node"])
 	_pops.clear()
+	_clear_trails()
+
+
+func _clear_trails() -> void:
 	for side in _trails:
 		_trails[side]["pts"].clear()
 		(_trails[side]["mesh"] as ImmediateMesh).clear_surfaces()
@@ -2221,7 +2227,7 @@ func _process(delta: float) -> void:
 		_spawn_due()
 		_spawn_extras()
 		_update_blades(delta)
-		_move_and_cut(delta)
+		_move_and_cut()
 		_move_extras()
 		if _song_over():
 			_finish()
@@ -2477,11 +2483,9 @@ func _clear_extras() -> void:
 	_in_wall = false
 
 
-func _move_and_cut(delta: float) -> void:
-	var speed: float = game["speed"]
+func _move_and_cut() -> void:
 	for i in range(_active.size() - 1, -1, -1):
 		var a: Dictionary = _active[i]
-		var node: MeshInstance3D = a["node"]
 		var was_z: float = a["pos"].z
 		_place_note(a, float(a["time"]) - _clock)
 		var pos: Vector3 = a["pos"]
@@ -2665,10 +2669,7 @@ func _finish() -> void:
 	_song_player.stop()
 	_board.text = "%s\n%d  rank %s\n%d%%  best combo %d" % [_song["title"], score, rank, int(acc), max_combo]
 	finished.emit(_results)
-	stopped.emit()
-	_bring_back()
-	if _projects() == null:
-		_hands_back()
+	_song_ended()
 
 
 func _update_board() -> void:
@@ -2912,6 +2913,11 @@ func _slice_take(take: int) -> AudioStreamWAV:
 		low_a += low_k * (v - low_a)  # then a low-pass takes the hiss's edge off (isaac)
 		low_b += low_k * (low_a - low_b)
 		data.encode_s16(i * 2, int(clampf(low_b * 1.15, -1.0, 1.0) * 30000.0))
+	return _wav(data, rate)
+
+
+# 16-bit mono samples as a sound.
+func _wav(data: PackedByteArray, rate: int) -> AudioStreamWAV:
 	var s := AudioStreamWAV.new()
 	s.format = AudioStreamWAV.FORMAT_16_BITS
 	s.mix_rate = rate
@@ -3092,9 +3098,7 @@ func _show_sabers() -> void:
 			_sabers[side].visible = shown
 	if not shown:
 		_blade.clear()
-		for side in _trails:
-			_trails[side]["pts"].clear()
-			(_trails[side]["mesh"] as ImmediateMesh).clear_surfaces()
+		_clear_trails()
 
 
 func _cyl(radius: float, height: float) -> CylinderMesh:
