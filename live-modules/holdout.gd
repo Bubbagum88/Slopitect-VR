@@ -325,6 +325,11 @@ const BODY_R := 0.25
 const RISE_TIME := 1.2
 const CLIMB_TIME := 1.0
 const DIE_TIME := 1.4
+# The dead's states, grouped (consts, so no list is made per zombie per frame).
+const WALKING := ["chase", "approach"]           # sway as they walk
+const CROWDING := ["chase", "approach", "tear"]   # push apart
+const SWIPING := ["tear", "chase"]                # can swipe at you
+const OUT_OF_REACH := ["dying", "rise", "climb"]  # the knife misses them
 const ROUND_BREAK := 9.0
 const FIRST_BREAK := 3.0
 const KNIFE_SPEED := 2.4         # m/s the left hand must swing
@@ -349,6 +354,8 @@ var guns: Array = []             # [{"id", "mag", "reserve"}]
 var gun_index := 0
 var tonics: Array = []
 var open_rooms := {"cabin": true}   # set from the map at each start
+var _boxes := []                 # _allowed_boxes(), kept until the rooms change
+var _boxes_for := 0              # the map and open rooms they were made for
 var planks := {}                 # window id -> boards on it
 var results := {}
 var power := false
@@ -426,6 +433,8 @@ var _blocked := PackedByteArray()  # 1: a wall, sill or obstacle is here
 var _cell_room := PackedInt32Array()  # the room a cell is in (index in rooms), -1 outside
 var _out_fields := {}            # window id -> steps to that window from each outside cell
 var _in_field := PackedInt32Array()  # steps to you from each cell of the open rooms
+var _in_next := PackedInt32Array()   # _path_step's answers on _in_field, by cell (-2 not yet asked)
+var _out_next := {}                  # window id -> the same for its _out_fields field
 var _in_from := -2               # the cell _in_field leads to
 var _in_dirty := true            # a door opened: make _in_field again
 var _knife_prev := Vector3.ZERO
@@ -1473,7 +1482,12 @@ func _max_health() -> float:
 
 
 # The rooms you may stand in (open ones), less a margin, and the open doorways.
+# Made again only when the map or the open rooms change, not every frame.
 func _allowed_boxes() -> Array:
+	var key := open_rooms.hash() ^ String(settings["map"]).hash()
+	if key == _boxes_for:
+		return _boxes
+	_boxes_for = key
 	var boxes := []
 	for room in open_rooms:
 		var r: Array = _map["rooms"][room]
@@ -1482,6 +1496,7 @@ func _allowed_boxes() -> Array:
 		if open_rooms.has(d["rooms"][0]) and open_rooms.has(d["rooms"][1]):
 			var w := DOOR_W / 2.0 - MARGIN
 			boxes.append(Rect2(d["at"][0] - w, d["at"][1] - w, 2.0 * w, 2.0 * w).grow(MARGIN * 1.5))
+	_boxes = boxes
 	return boxes
 
 
@@ -1624,13 +1639,8 @@ func _process(delta: float) -> void:
 		_down_t -= delta
 		if _down_t <= 0.0:
 			_get_up()
-	for e in effects.keys():
-		effects[e] -= delta
-		if effects[e] <= 0.0:
-			effects.erase(e)
-			_update_hud()
-	if not effects.is_empty() and int(effects.values().max() * 4.0) != int((effects.values().max() + delta) * 4.0):
-		_update_hud()  # the countdown, four times a second
+	if not effects.is_empty():
+		_effects_frame(delta)
 	if _sign_left > 0.0:
 		_sign_left -= delta
 		_sign.visible = _sign_left > 0.0
@@ -1642,6 +1652,20 @@ func _process(delta: float) -> void:
 		_boom.visible = _boom_left > 0.0
 	if _flash and _flash.visible and _cooldown < _rate() - 0.05:
 		_flash.visible = false
+
+
+# The drops' effects count down; the wrist shows it four times a second.
+func _effects_frame(delta: float) -> void:
+	var longest := 0.0
+	for e in effects.keys():
+		effects[e] -= delta
+		if effects[e] <= 0.0:
+			effects.erase(e)
+			_update_hud()
+		else:
+			longest = maxf(longest, effects[e])
+	if longest > 0.0 and int(longest * 4.0) != int((longest + delta) * 4.0):
+		_update_hud()
 
 
 # --- Rounds ----------------------------------------------------------------------------
@@ -1773,7 +1797,7 @@ func _move_dead(delta: float, you: Vector3) -> void:
 				var wnd := _window(z["window"])
 				var out := Vector3(wnd["out"][0], 0, wnd["out"][1])
 				var spot := Vector3(wnd["at"][0], 0, wnd["at"][1]) + out * 0.55
-				var step := _path_step(_out_fields.get(z["window"], PackedInt32Array()), z["pos"])
+				var step := _path_step(_out_fields.get(z["window"], PackedInt32Array()), z["pos"], _out_next.get(z["window"], PackedInt32Array()))
 				if step != Vector3.INF:
 					_walk_to(z, step, speed, delta)
 				elif _walk_to(z, spot, speed, delta):
@@ -1800,13 +1824,13 @@ func _move_dead(delta: float, you: Vector3) -> void:
 					z["y"] = 0.0
 					_set_state(z, "chase")
 			"chase":
-				if _stuck(z, delta):
+				if _stuck(z, delta, you_flat):
 					continue
 				var now_in := _room_at(z["pos"])
 				if not now_in.is_empty() and open_rooms.has(now_in):
 					z["room"] = now_in
 				var target := you_flat
-				var step := _path_step(_in_field, z["pos"])
+				var step := _path_step(_in_field, z["pos"], _in_next)
 				if step != Vector3.INF:
 					target = step
 				if z["swing"] >= 0.0:
@@ -1827,7 +1851,7 @@ func _move_dead(delta: float, you: Vector3) -> void:
 					continue
 		# A swipe: it rears back for SWING_TIME, then lunges; it only lands if
 		# you're still in reach then.
-		if z["state"] in ["tear", "chase"] and z["snare"] <= 0.0:
+		if z["state"] in SWIPING and z["snare"] <= 0.0:
 			z["cd"] -= delta
 			var reach: float = (z["pos"] as Vector3).distance_to(you_flat)
 			if z["swing"] >= 0.0:
@@ -1915,11 +1939,13 @@ func _build_grid() -> void:
 		if box.position.y < 0.3:  # reaches the ground
 			_mark(Rect2(box.position.x, box.position.z, box.size.x, box.size.z).grow(BODY), _blocked, 1)
 	_out_fields.clear()
+	_out_next.clear()
 	var outside := _walkable([])
 	for wnd in _map["windows"]:
 		var out := Vector3(wnd["out"][0], 0, wnd["out"][1])
 		var seed := _cell_of(Vector3(wnd["at"][0], 0, wnd["at"][1]) + out * 0.55)
 		_out_fields[wnd["id"]] = _field(seed, outside)
+		_out_next[wnd["id"]] = _fresh_steps()
 	_in_ok_open = []
 	_in_from = -2
 	_in_dirty = true
@@ -2019,20 +2045,25 @@ func _make_in_field(cell: int) -> void:
 		_in_ok = _walkable(open) if open.has(true) else PackedByteArray()
 		_in_ok.resize(_gw * _gh)  # no room open: nowhere inside
 	_in_field = _field(cell, _in_ok)
+	_in_next = _fresh_steps()
 
 
 # Where to walk next on a field: the middle of the neighbouring cell nearest
 # the goal, or Vector3.INF when off the field or a cell or two from the goal
 # (then walk straight to it).
-func _path_step(field: PackedInt32Array, from: Vector3) -> Vector3:
+# memo keeps each cell's answer for this field (the dead crowd the same
+# cells, and a field only changes when it's made again).
+func _path_step(field: PackedInt32Array, from: Vector3, memo := PackedInt32Array()) -> Vector3:
 	var i := _cell_of(from)
 	if field.is_empty() or i < 0 or field[i] <= 1:
 		return Vector3.INF
+	if memo.size() == field.size() and memo[i] != -2:
+		return _cell_middle(memo[i]) if memo[i] >= 0 else Vector3.INF
 	var x := i % _gw
 	var z := i / _gw
 	var best := i
-	for dz in [-1, 0, 1]:
-		for dx in [-1, 0, 1]:
+	for dz in range(-1, 2):
+		for dx in range(-1, 2):
 			var nx: int = x + dx
 			var nz: int = z + dz
 			if (dx == 0 and dz == 0) or nx < 0 or nz < 0 or nx >= _gw or nz >= _gh:
@@ -2044,7 +2075,17 @@ func _path_step(field: PackedInt32Array, from: Vector3) -> Vector3:
 				continue  # no cutting a corner
 			if field[n] < field[best] or (field[n] == field[best] and dx != 0 and dz != 0):
 				best = n
+	if memo.size() == field.size():
+		memo[i] = best if best != i else -1
 	return _cell_middle(best) if best != i else Vector3.INF
+
+
+# An empty memo for _path_step: one -2 (not yet asked) per cell.
+func _fresh_steps() -> PackedInt32Array:
+	var memo := PackedInt32Array()
+	memo.resize(_gw * _gh)
+	memo.fill(-2)
+	return memo
 
 
 # Where one bound for this window comes up: one of the two spawns nearest
@@ -2072,14 +2113,14 @@ func _spawn_spot(wnd: Dictionary) -> Vector3:
 # A chasing one that has hardly moved for a while, and isn't next to you,
 # is stuck (wedged in a corner or between others): it goes back out to a
 # window of your room and comes in again. Whether it was moved.
-func _stuck(z: Dictionary, delta: float) -> bool:
+func _stuck(z: Dictionary, delta: float, you_flat: Vector3) -> bool:
 	var pos: Vector3 = z["pos"]
 	if not z.has("anchor") or pos.distance_to(z["anchor"]) > STUCK_MOVE:
 		z["anchor"] = pos
 		z["still"] = 0.0
 		return false
 	z["still"] += delta
-	if z["still"] < STUCK_TIME or pos.distance_to(Vector3(_cam_local().x, 0, _cam_local().z)) < ATTACK_RANGE * 1.5:
+	if z["still"] < STUCK_TIME or pos.distance_to(you_flat) < ATTACK_RANGE * 1.5:
 		return false
 	var choices: Array = _map["windows"].filter(func(w): return w["room"] == _player_room)
 	if choices.is_empty():
@@ -2119,19 +2160,28 @@ func _walk_to(z: Dictionary, spot: Vector3, speed: float, delta: float) -> bool:
 # the next waits behind it (a queue, not a stack). Nobody is pushed into a
 # wall or out of its room.
 func _spread_out() -> void:
-	for i in _zombies.size():
-		var a: Dictionary = _zombies[i]
-		if not a["state"] in ["chase", "approach", "tear"]:
-			continue
-		for j in range(i + 1, _zombies.size()):
-			var b: Dictionary = _zombies[j]
-			if not b["state"] in ["chase", "approach", "tear"]:
+	# Only the crowding ones, their flat positions in packed arrays: the
+	# pairs check reads these, not the dictionaries (most pairs are apart).
+	var crowd: Array[Dictionary] = []
+	var px := PackedFloat32Array()
+	var pz := PackedFloat32Array()
+	for z in _zombies:
+		if z["state"] in CROWDING:
+			var p: Vector3 = z["pos"]
+			crowd.append(z)
+			px.append(p.x)
+			pz.append(p.z)
+	var gap2 := ZOMBIE_GAP * ZOMBIE_GAP
+	for i in crowd.size():
+		for j in range(i + 1, crowd.size()):
+			var dx := px[j] - px[i]
+			var dz := pz[j] - pz[i]
+			if dx * dx + dz * dz >= gap2:
 				continue
-			var d: Vector3 = b["pos"] - a["pos"]
-			d.y = 0.0
+			var a := crowd[i]
+			var b := crowd[j]
+			var d := Vector3(dx, 0.0, dz)
 			var l := d.length()
-			if l >= ZOMBIE_GAP:
-				continue
 			if l < 0.001:
 				d = Vector3(_rng.randf_range(-1, 1), 0, _rng.randf_range(-1, 1))
 				l = maxf(d.length(), 0.001)
@@ -2145,6 +2195,13 @@ func _spread_out() -> void:
 				_nudge(a, -push)
 			elif b_moves:
 				_nudge(b, push)
+			# Later pairs see where these two went, as before.
+			var pa: Vector3 = a["pos"]
+			var pb: Vector3 = b["pos"]
+			px[i] = pa.x
+			pz[i] = pa.z
+			px[j] = pb.x
+			pz[j] = pb.z
 
 
 func _nudge(z: Dictionary, by: Vector3) -> void:
@@ -2180,7 +2237,7 @@ func _window(id: String) -> Dictionary:
 func _place_zombie(z: Dictionary) -> void:
 	if _zombie_mm == null:
 		return
-	var sway := sin(z["phase"]) * 0.08 if z["state"] in ["chase", "approach"] else 0.0
+	var sway := sin(z["phase"]) * 0.08 if z["state"] in WALKING else 0.0
 	var lean := 0.0  # the swipe: back as it winds up, forward as it lunges, then up again
 	var sw: float = z.get("swing", -1.0)
 	if sw >= 0.0:
@@ -2466,7 +2523,7 @@ func _toll(from: Vector3, ahead: Vector3, spec: Dictionary) -> bool:
 			continue
 		any = true
 		_damage(z, spec["damage"] * (1.0 - 0.5 * d / reach), false, {"pierce": 1})
-		if z["state"] in ["chase", "approach"]:
+		if z["state"] in WALKING:
 			var push := Vector3(to.x, 0, to.z).normalized()
 			var moved := 0.0
 			while moved < float(spec["knock"]):
@@ -2574,7 +2631,7 @@ func _knife_frame(delta: float) -> void:
 	if _knife_cd > 0.0 or speed < KNIFE_SPEED or speed > 30.0:
 		return
 	for z in _zombies:
-		if z["state"] in ["dying", "rise", "climb"]:
+		if z["state"] in OUT_OF_REACH:
 			continue
 		var body: Vector3 = z["pos"] + Vector3(0, clampf(tip.y, 0.6, HEAD_Y), 0)
 		if body.distance_to(tip) < KNIFE_REACH:
@@ -2849,10 +2906,7 @@ func use_crate() -> bool:
 			return true
 		"offer":
 			_give_gun(_crate_gun)
-			_crate_state = "idle"
-			_crate_label.text = "Lucky Crate\n%d" % CRATE_COST
-			if _crate_show:
-				_crate_show.visible = false
+			_crate_idle()
 			_sound("buy", null, 0.8, 1.3)
 			return true
 	return false
@@ -2865,9 +2919,10 @@ func _crate_frame(delta: float) -> void:
 	match _crate_state:
 		"shuffle":
 			var id: String = CRATE_GUNS[int(_crate_t * 12.0) % CRATE_GUNS.size()]
-			_crate_label.text = GUNS[id]["name"]
-			_crate_show.mesh = _gun_mesh_for(id)
-			_crate_show.visible = true
+			if _crate_label.text != GUNS[id]["name"]:  # twelve changes a second, not one a frame
+				_crate_label.text = GUNS[id]["name"]
+				_crate_show.mesh = _gun_mesh_for(id)
+				_crate_show.visible = true
 			if _crate_t <= 0.0:
 				_crate_state = "offer"
 				_crate_t = CRATE_OFFER
@@ -2876,11 +2931,16 @@ func _crate_frame(delta: float) -> void:
 				_show_prompt()
 		"offer":
 			if _crate_t <= 0.0:
-				_crate_state = "idle"
-				_crate_label.text = "Lucky Crate\n%d" % CRATE_COST
-				if _crate_show:
-					_crate_show.visible = false
+				_crate_idle()
 				_show_prompt()
+
+
+# The crate shut again, showing its price.
+func _crate_idle() -> void:
+	_crate_state = "idle"
+	_crate_label.text = "Lucky Crate\n%d" % CRATE_COST
+	if _crate_show:
+		_crate_show.visible = false
 
 
 # --- Power, the Anvil, the shield --------------------------------------------------------
@@ -3306,8 +3366,10 @@ func _show_hurt() -> void:
 		return
 	var hurt := 1.0 - health / _max_health()
 	_hurt.visible = hurt > 0.05
-	if _hurt.visible:
-		(_hurt.material_override as StandardMaterial3D).albedo_color = Color(0.6, 0.0, 0.0, clampf(hurt * 0.55, 0.0, 0.5))
+	var mat := _hurt.material_override as StandardMaterial3D
+	var alpha := clampf(hurt * 0.55, 0.0, 0.5)
+	if _hurt.visible and not is_equal_approx(mat.albedo_color.a, alpha):  # only as health changes
+		mat.albedo_color = Color(0.6, 0.0, 0.0, alpha)
 
 
 func _pulse(hand: String, strength: float, seconds: float) -> void:

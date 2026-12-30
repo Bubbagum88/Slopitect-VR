@@ -79,7 +79,7 @@ const TOP_SIZE := Vector2(1.1, 0.16)
 const WORLD := "soular"
 const SETTINGS_PATH := "user://soular.json"
 const SAVE_FILE := "soular.json"
-const SAVE_VERSION := 2           # 1 (step 1) still opens
+const SAVE_VERSION := 3           # 1 (step 1) and 2 (full planets) still open
 const DEFAULTS := {"size": "small", "shape": "spiral", "climate": "temperate", "color": 0, "sounds": true}
 
 # --- The galaxy ---
@@ -262,7 +262,6 @@ var _turn := 0.0
 var _pan := Vector2.ZERO        # metres on the table
 var _ui_due := {}               # panel -> true: redraw at the next chance
 var _ui_t := 0.0
-var _top_t := 0.0
 var _pick_slot := -1            # Build tab: the empty slot being filled
 var _sounds := {}
 var _drone := -1
@@ -641,16 +640,25 @@ func _build_top() -> void:
 		"action": {"cmd": "soular_do", "act": "show"}})
 	els.append({"type": "text", "id": "res", "text": _res_line(0), "at": [0.0, -0.035], "width": w})
 	var place := _panel_place(0.0, -0.75, 1.62)
+	# The date and resources are left out of the comparison: they change
+	# every day and go through _update_top_line, not a rebuilt panel.
+	var key := els.duplicate(true)
+	key[0]["text"] = ""
+	key[-1]["text"] = ""
 	if _panel_exists(TOP):
-		if _drawn.get(TOP) == [els]:
+		if _drawn.get(TOP) == [key]:
+			_update_top_line()
 			return
 		_run({"cmd": "ui_update", "id_panel": TOP, "elements": els})
-		_drawn[TOP] = [els.duplicate(true)]
+		_drawn[TOP] = [key]
 	else:
-		_drawn.erase(TOP)
-		var request := {"cmd": "ui_add", "id_panel": TOP, "title": TITLE, "size": [TOP_SIZE.x, TOP_SIZE.y], "chrome": false, "visible": true, "scale": 1.3}
+		var request := {"cmd": "ui_add", "id_panel": TOP, "title": TITLE, "size": [TOP_SIZE.x, TOP_SIZE.y], "chrome": false, "visible": true, "scale": 1.3,
+			"elements": els}
 		request.merge(place)
-		_run(request)
+		if _run(request).get("ok", false):
+			_drawn[TOP] = [key]
+		else:
+			_drawn.erase(TOP)
 	_top_texts.clear()
 	_update_top_line()  # the live date and resources over what was just drawn
 
@@ -1167,11 +1175,16 @@ func _enter() -> String:
 	return ""
 
 
-func _leave(_request: Dictionary) -> Dictionary:
+# The game stopped and kept, its windows put away (leaving its world).
+func _put_away() -> void:
 	_stop_game()
 	_save_game()
 	for p in PANELS:
 		_hide(p)
+
+
+func _leave(_request: Dictionary) -> Dictionary:
+	_put_away()
 	if _projects() == null:
 		_stage_off()
 		return {"ok": true}
@@ -1194,10 +1207,7 @@ func _on_world_changed(project: String, _folder: String) -> void:
 		_stage_on()
 		_show_if_idle.call_deferred()
 	else:
-		_stop_game()
-		_save_game()
-		for p in PANELS:
-			_hide(p)
+		_put_away()
 		_stage_off()
 
 
@@ -1462,6 +1472,14 @@ func _make_planets(rng: RandomNumberGenerator, star: Dictionary) -> Array:
 		var moons := rng.randi_range(0, 3) if climate == "gas" else (1 if rng.randf() < 0.3 else 0)
 		out.append(_planet("%s %s" % [star["name"], ROMAN[i]], climate, size, moons, rng.randf() * TAU))
 	return out
+
+
+# Nobody has touched it: unowned, nothing built or on order, no defences or
+# damage. Saved as just [climate, size, moons]; the rest is _planet's own.
+func _untouched(pl: Dictionary) -> bool:
+	return pl["owner"] == -1 and pl["hit"] == -1 and pl["building"].is_empty() and pl["yard"].is_empty() and pl["works"].is_empty() \
+		and pl["platforms"] == 0.0 and pl["shield"] == 0.0 and pl["shield_max"] == 0.0 and pl["integrity"] == 100.0 \
+		and not pl.get("capital", false) and pl["slots"].count("") == pl["slots"].size()
 
 
 func _planet(planet_name: String, climate: String, size: int, moons: int, phase: float) -> Dictionary:
@@ -2086,6 +2104,12 @@ func _day() -> void:
 			_work_planet(e, c[0], c[1])
 	if day % MONTH == 0:
 		_month()
+	# Each rival plans once a month too, but on its own day (rival 1 on the
+	# month's first day, rival 2 on the second...), so the month's end isn't
+	# one long frame of every rival thinking at once.
+	var thinker := day % MONTH
+	if day > MONTH and thinker > 0 and thinker < empires.size() and empires[thinker]["ai"]:
+		_think(thinker)
 	if day % YEAR == 0:
 		_save_game(false, true)
 
@@ -2245,8 +2269,6 @@ func _month() -> void:
 			empires[e]["res"][r] = maxf(0.0, float(empires[e]["res"][r]) + float(inc[r]))
 		empires[e]["trade_last"] = float(empires[e].get("trade", 0.0))
 		empires[e]["trade"] = 0.0
-		if empires[e]["ai"]:
-			_think(e)
 	_due(TOP)
 	month_passed.emit(day)
 
@@ -2809,19 +2831,27 @@ func _stage_off() -> void:
 		_bridge.queue_free()
 	_bridge = null
 	_holo = null
+	_forget_map_nodes()
+	_hover_ring = null
+	_pick_ring = null
+	_hover_label = null
+	set_process(false)
+
+
+# Lets go of the map's pieces (freed with the table or the hologram).
+func _forget_map_nodes() -> void:
 	_galaxy_node = null
 	_system_node = null
 	_star_mm = null
 	_hex_mm = null
 	_ship_mm = null
 	_lanes_mesh = null
-	_hover_ring = null
-	_pick_ring = null
-	_hover_label = null
+	_route_mesh = null
+	_alert_mm = null
+	_beams = null
 	_planet_nodes.clear()
 	_sys_ships.clear()
 	_hover = {}
-	set_process(false)
 
 
 # The table goes in front of you, its foot on the floor.
@@ -2969,18 +2999,7 @@ func _rebuild_map() -> void:
 	for c in _holo.get_children():
 		_holo.remove_child(c)
 		c.queue_free()
-	_galaxy_node = null
-	_system_node = null
-	_star_mm = null
-	_hex_mm = null
-	_ship_mm = null
-	_lanes_mesh = null
-	_route_mesh = null
-	_alert_mm = null
-	_beams = null
-	_planet_nodes.clear()
-	_sys_ships.clear()
-	_hover = {}
+	_forget_map_nodes()
 	_hover_ring = _ring_node(Color(1, 1, 1, 0.9), 0.022)
 	_pick_ring = _ring_node(Color(1.0, 0.85, 0.3, 1.0), 0.028)
 	_hover_label = Label3D.new()
@@ -3101,11 +3120,19 @@ func _make_galaxy() -> void:
 func _refresh_galaxy() -> void:
 	if _star_mm == null:
 		return
-	var mm := _star_mm.multimesh
-	var hm := _hex_mm.multimesh
-	for s in stars.size():
-		var k := _known(0, s)
-		var info: Dictionary = STAR_KINDS[stars[s]["kind"]]
+	# Every star and owner hex written into two buffers and handed over at
+	# once (one call each, not two per star). A row-major 3x4 transform,
+	# then the colour, per instance.
+	var known: PackedByteArray = empires[0]["known"]
+	var n := stars.size()
+	var sbuf := PackedFloat32Array()
+	sbuf.resize(n * 16)
+	var hbuf := PackedFloat32Array()
+	hbuf.resize(n * 16)  # zeros: a hex shrunk to nothing
+	for s in n:
+		var k := int(known[s])
+		var star: Dictionary = stars[s]
+		var info: Dictionary = STAR_KINDS[star["kind"]]
 		var col: Color = info["color"]
 		var size: float = STAR_SIZE * float(info["r"])
 		if k == 0:
@@ -3113,24 +3140,44 @@ func _refresh_galaxy() -> void:
 			size *= 0.75
 		elif k == 1:
 			col = col.darkened(0.35)
-		mm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3.ONE * size), _star_local(s)))
-		mm.set_instance_color(s, col)
-		var owner: int = stars[s]["owner"]
+		var p: Vector2 = star["pos"]
+		var x := p.x * HOLO_R
+		var z := p.y * HOLO_R
+		var o := s * 16
+		sbuf[o] = size
+		sbuf[o + 3] = x
+		sbuf[o + 5] = size
+		sbuf[o + 10] = size
+		sbuf[o + 11] = z
+		sbuf[o + 12] = col.r
+		sbuf[o + 13] = col.g
+		sbuf[o + 14] = col.b
+		sbuf[o + 15] = col.a
+		var owner: int = star["owner"]
 		if owner >= 0 and k > 0:
 			var hc: Color = empires[owner]["color"]
 			hc.a = 1.0
-			hm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3(0.055, 1, 0.055)), _star_local(s) + Vector3(0, -0.015, 0)))
-			hm.set_instance_color(s, hc * 0.6)
-		else:
-			hm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3.ZERO), Vector3.ZERO))
+			hc *= 0.6
+			hbuf[o] = 0.055
+			hbuf[o + 3] = x
+			hbuf[o + 5] = 1.0
+			hbuf[o + 7] = -0.015
+			hbuf[o + 10] = 0.055
+			hbuf[o + 11] = z
+			hbuf[o + 12] = hc.r
+			hbuf[o + 13] = hc.g
+			hbuf[o + 14] = hc.b
+			hbuf[o + 15] = hc.a
+	_star_mm.multimesh.buffer = sbuf
+	_hex_mm.multimesh.buffer = hbuf
 	var pts := PackedVector3Array()
 	var cols := PackedColorArray()
 	for a in stars.size():
 		for b in stars[a]["lanes"]:
 			if b < a:
 				continue
-			var ka := _known(0, a)
-			var kb := _known(0, b)
+			var ka := int(known[a])
+			var kb := int(known[b])
 			if ka == 0 and kb == 0:
 				continue
 			var c := Color(0.3, 0.7, 1.0) * (0.9 if ka > 0 and kb > 0 else 0.4)
@@ -3141,14 +3188,7 @@ func _refresh_galaxy() -> void:
 			pts.append(_star_local(b))
 			cols.append(c)
 			cols.append(c)
-	var mesh := ArrayMesh.new()
-	if not pts.is_empty():
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = pts
-		arrays[Mesh.ARRAY_COLOR] = cols
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
-	_lanes_mesh.mesh = mesh
+	_lanes_mesh.mesh = _lines_mesh(pts, cols)
 	_refresh_routes()
 	_refresh_alerts()
 	_refresh_ships()
@@ -3184,6 +3224,11 @@ func _refresh_routes() -> void:
 				cols.append(c)
 				cols.append(c)
 			at = nxt
+	_route_mesh.mesh = _lines_mesh(pts, cols)
+
+
+# Coloured lines (pairs of points), one draw; empty when there are none.
+func _lines_mesh(pts: PackedVector3Array, cols: PackedColorArray) -> ArrayMesh:
 	var mesh := ArrayMesh.new()
 	if not pts.is_empty():
 		var arrays := []
@@ -3191,7 +3236,7 @@ func _refresh_routes() -> void:
 		arrays[Mesh.ARRAY_VERTEX] = pts
 		arrays[Mesh.ARRAY_COLOR] = cols
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
-	_route_mesh.mesh = mesh
+	return mesh
 
 
 # A red ring on each system you can see where there was a fight lately.
@@ -3367,14 +3412,8 @@ func _orbit_line(r: float, color: Color) -> MeshInstance3D:
 	var cols := PackedColorArray()
 	cols.resize(pts.size())
 	cols.fill(color)
-	var arrays := []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = pts
-	arrays[Mesh.ARRAY_COLOR] = cols
-	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
 	var line := MeshInstance3D.new()
-	line.mesh = mesh
+	line.mesh = _lines_mesh(pts, cols)
 	line.material_override = _holo_material(1.0)
 	return line
 
@@ -3758,7 +3797,6 @@ func _process(delta: float) -> void:
 			if whole > 0:
 				_day_t -= whole
 				advance_days(whole)
-				_top_t += delta
 				_ships_due = true  # idle ships circle their star day by day
 		if _map_due:
 			_map_due = false
@@ -3829,22 +3867,28 @@ func _save_game(_always := false, in_background := false) -> String:
 		var wars := []
 		for o in e["war"]:
 			wars.append([o, e["war"][o]])
-		es.append({"name": e["name"], "color": e["color"].to_html(false), "climate": e["climate"], "home": e["home"], "res": e["res"], "ai": e["ai"],
+		es.append({"name": e["name"], "color": e["color"].to_html(false), "climate": e["climate"], "home": e["home"], "res": e["res"].duplicate(), "ai": e["ai"],
 			"known": Marshalls.raw_to_base64(e["known"]), "war": wars, "trade": e.get("trade", 0.0), "trade_last": e.get("trade_last", 0.0)})
 	var st := []
 	for s in stars.size():
 		var ps := []
 		for pl in stars[s]["planets"]:
-			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"],
-				"building": pl.get("building", {}), "yard": pl.get("yard", {}), "capital": pl.get("capital", false),
+			if _untouched(pl):
+				ps.append([pl["climate"], pl["size"], pl["moons"]])  # most planets: just what it is
+				continue
+			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"].duplicate(),
+				"building": pl.get("building", {}).duplicate(true), "yard": pl.get("yard", {}).duplicate(true), "capital": pl.get("capital", false),
 				"platforms": pl.get("platforms", 0.0), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0),
-				"integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}), "hit": pl.get("hit", -1)})
+				"integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}).duplicate(true), "hit": pl.get("hit", -1)})
 		st.append({"owner": stars[s]["owner"], "anomaly": stars[s]["anomaly"], "planets": ps})
+	# Everything above is new or copied, so only the ships, log and alerts
+	# need copying for the background writer (not a deep copy of it all).
 	var data := {"version": SAVE_VERSION, "seed": game_seed, "size": size_name, "shape": shape, "day": day, "speed": speed,
-		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships, "log": log_lines, "view": view, "view_star": view_star, "alerts": _alerts}
+		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships.duplicate(true), "log": log_lines.duplicate(), "view": view,
+		"view_star": view_star, "alerts": _alerts.duplicate(true)}
 	DirAccess.make_dir_recursive_absolute(_save_path.get_base_dir())
 	if in_background:
-		_save_task = WorkerThreadPool.add_task(_write_in_background.bind(_save_path, data.duplicate(true)), false, "SOUL-ar save")
+		_save_task = WorkerThreadPool.add_task(_write_in_background.bind(_save_path, data), false, "SOUL-ar save")
 		return ""
 	return _lib.write_json(_save_path, data)
 
@@ -3875,7 +3919,7 @@ func _load_game() -> bool:
 	if _save_path.is_empty() or _lib == null:
 		return false
 	var got = _lib.read_json(_save_path)
-	if typeof(got) != TYPE_DICTIONARY or not int(got.get("version", 0)) in [1, SAVE_VERSION] or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
+	if typeof(got) != TYPE_DICTIONARY or not int(got.get("version", 0)) in [1, 2, SAVE_VERSION] or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
 		return false
 	game_seed = int(got["seed"])
 	size_name = got["size"]
@@ -3892,9 +3936,14 @@ func _load_game() -> bool:
 		var ps := []
 		var saved: Array = st[s]["planets"]
 		for i in saved.size():
-			var d: Dictionary = saved[i]
 			var phase: float = stars[s]["planets"][i]["phase"] if i < stars[s]["planets"].size() else 0.0
-			var pl := _planet("%s %s" % [stars[s]["name"], ROMAN[i]], d["climate"], int(d["size"]), int(d["moons"]), phase)
+			var planet_name := "%s %s" % [stars[s]["name"], ROMAN[i]]
+			if saved[i] is Array:  # untouched (version 3): climate, size, moons
+				var a: Array = saved[i]
+				ps.append(_planet(planet_name, a[0], int(a[1]), int(a[2]), phase))
+				continue
+			var d: Dictionary = saved[i]
+			var pl := _planet(planet_name, d["climate"], int(d["size"]), int(d["moons"]), phase)
 			pl["owner"] = int(d["owner"])
 			pl["slots"] = d["slots"]
 			pl["building"] = _ints(d.get("building", {}), ["slot"])
@@ -3998,11 +4047,7 @@ func _tone(notes: Array, seconds: float, decay: float, volume: float) -> AudioSt
 		var v := sin(TAU * float(notes[n]) * t) * exp(-decay * local) * minf(1.0, local / 0.004)
 		v *= minf(1.0, (seconds - t) / 0.01)
 		data.encode_s16(i * 2, clampi(int(v * volume * 32000.0), -32768, 32767))
-	var wav := AudioStreamWAV.new()
-	wav.format = AudioStreamWAV.FORMAT_16_BITS
-	wav.mix_rate = rate
-	wav.data = data
-	return wav
+	return _wav(data, rate)
 
 
 # A low noise burst (a ship breaking up): filtered noise, fading out.
@@ -4019,11 +4064,7 @@ func _rumble(seconds: float, decay: float, volume: float) -> AudioStreamWAV:
 		low += (rng.randf_range(-1.0, 1.0) - low) * 0.08
 		var v := (low * 2.5 + sin(TAU * 48.0 * t) * 0.4) * exp(-decay * t) * minf(1.0, t / 0.005)
 		data.encode_s16(i * 2, clampi(int(v * volume * 32000.0), -32768, 32767))
-	var wav := AudioStreamWAV.new()
-	wav.format = AudioStreamWAV.FORMAT_16_BITS
-	wav.mix_rate = rate
-	wav.data = data
-	return wav
+	return _wav(data, rate)
 
 
 # Four seconds of low hum that loops without a seam (whole cycles of each tone).
@@ -4041,13 +4082,19 @@ func _drone_wave() -> AudioStreamWAV:
 		for tone in tones:
 			v += sin(TAU * tone[0] * t) * tone[1]
 		data.encode_s16(i * 2, clampi(int(v * swell * 9000.0), -32768, 32767))
+	var wav := _wav(data, rate)
+	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	wav.loop_begin = 0
+	wav.loop_end = count
+	return wav
+
+
+# 16-bit mono samples as a sound.
+func _wav(data: PackedByteArray, rate: int) -> AudioStreamWAV:
 	var wav := AudioStreamWAV.new()
 	wav.format = AudioStreamWAV.FORMAT_16_BITS
 	wav.mix_rate = rate
 	wav.data = data
-	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
-	wav.loop_begin = 0
-	wav.loop_end = count
 	return wav
 
 

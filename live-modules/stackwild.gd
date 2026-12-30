@@ -190,7 +190,7 @@ var _busy := {}                 # sections being meshed now
 var _again := {}                # changed while being meshed
 var _sections := {}             # Vector3i -> MeshInstance3D
 var _tris := {}                 # Vector3i -> triangles
-var _meshed := 0                # sections meshed since the world opened
+var _meshed := 0                # sections meshed since the world opened (tests check it)
 var _spawn := Vector3.ZERO      # land space
 var _start_at = null            # where you stood when last saved (Vector3), or null
 var _save_path := ""
@@ -1067,8 +1067,8 @@ func _start_jobs() -> void:
 			return
 		_queued.erase(key)
 		var cols := []
-		for dz in [-1, 0, 1]:
-			for dx in [-1, 0, 1]:
+		for dz in range(-1, 2):
+			for dx in range(-1, 2):
 				cols.append(_column(key.x + dx, key.z + dz))
 		job = {"kind": "mesh", "key": key, "cols": cols, "sy": key.y, "world": _world_id, "out": {}}
 		_busy[key] = true
@@ -1599,8 +1599,7 @@ func _stage_on() -> void:
 
 
 func _stage_off() -> void:
-	_wait_jobs()
-	_world_id += 1
+	_clear_world()  # waits for the workers, drops the sections and queues
 	if _swapped.has("environment") and is_instance_valid(_swapped["environment"][0]):
 		_swapped["environment"][0].environment = _swapped["environment"][1]
 	if _swapped.has("floor") and is_instance_valid(_swapped["floor"][0]):
@@ -1615,20 +1614,8 @@ func _stage_off() -> void:
 	_outline = null
 	_crack = null
 	_beam = null
-	_sections.clear()
-	_tris.clear()
-	_queue.clear()
-	_urgent.clear()
-	_queued.clear()
-	_busy.clear()
-	_again.clear()
-	_gen_queue.clear()
-	_cols.clear()
-	_packed.clear()
-	_ready_now = false
 	_n = 0
 	_size = 0
-	_hit = {}
 	_save_path = ""
 	set_process(false)
 
@@ -2024,51 +2011,7 @@ func _show_aim(on: bool, from := Vector3.ZERO, dir := Vector3.FORWARD) -> void:
 				node.visible = false
 		return
 	if _outline == null:
-		_outline = MeshInstance3D.new()
-		_outline.name = "outline"
-		var lines := ArrayMesh.new()
-		var pts := PackedVector3Array()
-		var e := 0.004
-		var c := [Vector3(-e, -e, -e), Vector3(1 + e, -e, -e), Vector3(1 + e, -e, 1 + e), Vector3(-e, -e, 1 + e)]
-		for i in 4:
-			var a: Vector3 = c[i]
-			var b: Vector3 = c[(i + 1) % 4]
-			var up := Vector3(0, 1 + 2 * e, 0)
-			pts.append_array([a, b, a + up, b + up, a, a + up])
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = pts
-		lines.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
-		_outline.mesh = lines
-		var m := StandardMaterial3D.new()
-		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		m.albedo_color = Color(0.05, 0.05, 0.05)
-		_outline.material_override = m
-		_land.add_child(_outline)
-		_beam = MeshInstance3D.new()
-		_beam.name = "beam"
-		var stick := BoxMesh.new()
-		stick.size = Vector3(0.004, 0.004, 1.0)
-		_beam.mesh = stick
-		var bm := StandardMaterial3D.new()
-		bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		bm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		bm.albedo_color = Color(1, 1, 1, 0.35)
-		_beam.material_override = bm
-		_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		_land.add_child(_beam)
-		_crack = MeshInstance3D.new()
-		_crack.name = "crack"
-		var cube := BoxMesh.new()
-		cube.size = Vector3.ONE * 1.01
-		_crack.mesh = cube
-		var cm := StandardMaterial3D.new()
-		cm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		cm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		cm.albedo_color = Color(0, 0, 0, 0)
-		_crack.material_override = cm
-		_crack.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		_land.add_child(_crack)
+		_make_aim_nodes()
 	var length := REACH
 	if not _hit.is_empty():
 		var cell: Vector3i = _hit["cell"]
@@ -2080,6 +2023,56 @@ func _show_aim(on: bool, from := Vector3.ZERO, dir := Vector3.FORWARD) -> void:
 	_beam.visible = true
 	var basis := Basis.looking_at(dir, Vector3.UP if absf(dir.y) < 0.99 else Vector3.FORWARD)
 	_beam.transform = Transform3D(basis.scaled_local(Vector3(1, 1, maxf(length, 0.01))), from + dir * length * 0.5)
+
+
+# The aim's pieces, made the first time you point: the outline round the
+# block you point at, the beam from your hand, and the digging crack.
+func _make_aim_nodes() -> void:
+	_outline = MeshInstance3D.new()
+	_outline.name = "outline"
+	var lines := ArrayMesh.new()
+	var pts := PackedVector3Array()
+	var e := 0.004
+	var c := [Vector3(-e, -e, -e), Vector3(1 + e, -e, -e), Vector3(1 + e, -e, 1 + e), Vector3(-e, -e, 1 + e)]
+	for i in 4:
+		var a: Vector3 = c[i]
+		var b: Vector3 = c[(i + 1) % 4]
+		var up := Vector3(0, 1 + 2 * e, 0)
+		pts.append_array([a, b, a + up, b + up, a, a + up])
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = pts
+	lines.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+	_outline.mesh = lines
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = Color(0.05, 0.05, 0.05)
+	_outline.material_override = m
+	_land.add_child(_outline)
+	_beam = MeshInstance3D.new()
+	_beam.name = "beam"
+	var stick := BoxMesh.new()
+	stick.size = Vector3(0.004, 0.004, 1.0)
+	_beam.mesh = stick
+	var bm := StandardMaterial3D.new()
+	bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bm.albedo_color = Color(1, 1, 1, 0.35)
+	_beam.material_override = bm
+	_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_land.add_child(_beam)
+	_crack = MeshInstance3D.new()
+	_crack.name = "crack"
+	var cube := BoxMesh.new()
+	cube.size = Vector3.ONE * 1.01
+	_crack.mesh = cube
+	var cm := StandardMaterial3D.new()
+	cm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	cm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	cm.albedo_color = Color(0, 0, 0, 0)
+	_crack.material_override = cm
+	_crack.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_land.add_child(_crack)
 
 
 func _show_crack() -> void:

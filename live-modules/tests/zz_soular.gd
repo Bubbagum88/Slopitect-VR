@@ -534,6 +534,39 @@ func _go() -> void:
 	_g.advance_days(30)
 	_check("the opened game carries on", _g.day == day_saved + 30)
 
+	# --- The save's short form for untouched planets; old saves still open ----------------------------
+	_run({"cmd": "soular_save"})
+	var file: String = _g._game_path()
+	var saved_now = JSON.parse_string(FileAccess.get_file_as_string(file))
+	var short := 0
+	var full := 0
+	for s in saved_now["stars"]:
+		for entry in s["planets"]:
+			if entry is Array: short += 1
+			else: full += 1
+	_check("version 3 keeps untouched planets short, touched ones whole", int(saved_now["version"]) == 3 and short > full and full > 0, [short, full])
+	var print_before := _fingerprint()
+	# The same game as version 2 wrote it: every planet a whole dictionary.
+	for s in saved_now["stars"]:
+		for i in s["planets"].size():
+			var entry = s["planets"][i]
+			if entry is Array:
+				s["planets"][i] = {"climate": entry[0], "size": entry[1], "moons": entry[2], "owner": -1, "slots": [], "building": {}, "yard": {},
+					"capital": false, "platforms": 0.0, "shield": 0.0, "shield_max": 0.0, "integrity": 100.0, "works": {}, "hit": -1}
+				s["planets"][i]["slots"].resize(int(entry[1]) * 2 + int(entry[2]) * _g.MOON_SLOTS)
+				s["planets"][i]["slots"].fill("")
+	saved_now["version"] = 2
+	var old_file := FileAccess.open(file, FileAccess.WRITE)
+	old_file.store_string(JSON.stringify(saved_now))
+	old_file.close()
+	_g.advance_days(3)
+	_check("an old (version 2) save opens", _g._load_game(), "load failed")
+	_check("and comes back the same as the new form", _fingerprint() == print_before)
+	_run({"cmd": "soular_save"})
+	_check("saving it again writes version 3", int(JSON.parse_string(FileAccess.get_file_as_string(file))["version"]) == 3)
+	_check("which opens the same too", _g._load_game() and _fingerprint() == print_before)
+	_g._rebuild_map()
+
 	# --- Leave and unload ---------------------------------------------------------------------------------
 	reply = _run({"cmd": "soular_leave"})
 	await _frames(5)
@@ -556,6 +589,17 @@ func _go() -> void:
 	var env := (ctx["world"].get_parent() as Node).get_node_or_null("WorldEnvironment") as WorldEnvironment
 	_check("unloading puts the room back", env == null or env.environment.background_color != Color(0.01, 0.012, 0.03))
 	_finish()
+
+
+# Everything about the planets and stars that a save keeps, as one string.
+func _fingerprint() -> String:
+	var parts := [_g.day]
+	for st in _g.stars:
+		parts.append(st["owner"])
+		for pl in st["planets"]:
+			parts.append([pl["name"], pl["climate"], pl["size"], pl["moons"], pl["owner"], pl["slots"], pl["building"], pl["yard"], pl["works"],
+				pl["platforms"], pl["shield"], pl["shield_max"], pl["integrity"], pl["hit"], pl.get("capital", false), snappedf(pl["phase"], 0.0001)])
+	return JSON.stringify(parts)
 
 
 func _finish() -> void:
