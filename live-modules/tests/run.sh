@@ -10,6 +10,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 G=${GODOT:?set GODOT to the Godot 4.7.2 binary}
 WORK=${WORK:-${TMPDIR:-/tmp}/slopitect-test}
 export HOME=$WORK/home
+export SLOPITECT_REPO=$REPO  # tests that check repo files (agent skills) read them from here
 W=$WORK/game
 if [ "$FRESH" = 1 ] || [ ! -d "$W" ]; then
   rm -rf "$HOME" "$W"; mkdir -p "$HOME"

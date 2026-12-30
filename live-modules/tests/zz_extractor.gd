@@ -230,6 +230,18 @@ func _go() -> void:
 	r = await _r({"cmd": "extract_do", "act": "toggle"})
 	_check("toggle closes", not (await _r({"cmd": "ui_get", "id_panel": "extractor"}))["panel"]["visible"])
 
+	# The agent's skill for it names the real commands.
+	var repo := OS.get_environment("SLOPITECT_REPO")
+	var skill := FileAccess.get_file_as_string(repo + "/live-modules/agent_skills/slopitect-extract/SKILL.md") if not repo.is_empty() else ""
+	_check("the agent skill is there", skill.begins_with("---\nname: slopitect-extract\ndescription: "), repo)
+	var named := {}
+	var words := RegEx.create_from_string("extract_[a-z]+")
+	for m in words.search_all(skill):
+		named[m.get_string()] = true
+	var registered := Array(ctx["server"].commands()).filter(func(c): return c.begins_with("extract_"))
+	_check("every command the skill names exists", named.keys().all(func(c): return c in registered), [named.keys(), registered])
+	_check("the skill covers every command", registered.all(func(c): return named.has(c)), registered)
+
 	# Unload leaves nothing behind.
 	r = await _r({"cmd": "code_unload", "name": "extractor"})
 	await _frames(5)
