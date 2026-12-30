@@ -51,6 +51,10 @@ var _world_folder := ""  # the save module's folder: a new one (another project)
 var _trigger_down := false
 var _scan_soon_pending := false
 var _lib: SlopitectModule
+var _built := {}  # id_panel -> the signature of what it was last built with
+var _windows_list: Array = []  # _windows() as last worked out
+var _windows_due := true  # a module came, went or changed its menu_info(): work _windows() out again
+var _waiting := {}  # a hidden tool menu's id_panel -> [title, elements]: built when it opens
 
 
 func setup() -> String:
@@ -74,10 +78,16 @@ func lib_ready(lib) -> void:
 	if lib == null:
 		return
 	for event in ["module_loaded", "module_unloaded", "info_changed"]:
+		lib.follow(self, "lib", event, _windows_news)
 		lib.follow(self, "lib", event, _scan_soon)
 	lib.follow(self, "vrui", "pressed", _scan_soon)
+	lib.follow(self, "vrui", "panel_shown", _on_shown)
 	lib.follow(self, "projects", "project_changed", _scan_soon)
 	_scan_soon()
+
+
+func _windows_news(_module_name: String) -> void:
+	_windows_due = true
 
 
 func _scan_soon(_a = null, _b = null) -> void:
@@ -90,6 +100,15 @@ func _scan_now() -> void:
 	_scan_soon_pending = false
 	if is_inside_tree():
 		_scan()
+
+
+# A tool menu whose buttons changed while it was hidden is built as it opens
+# (in the same frame, before it's drawn).
+func _on_shown(id_panel: String, on: bool) -> void:
+	if on and _waiting.has(id_panel):
+		var wanted: Array = _waiting[id_panel]
+		_waiting.erase(id_panel)
+		_put(id_panel, wanted[0], wanted[1], {})
 
 
 func _exit_tree() -> void:
@@ -165,7 +184,7 @@ func thing_snapshot(node_name: String) -> Dictionary:
 			var state = child.call("thing_state", node_name)
 			if typeof(state) == TYPE_DICTIONARY and not state.is_empty():
 				snapshot["modules"][String(child.name)] = state
-	var shapes: SlopitectModule = ctx["modules"].module("shapes")
+	var shapes: SlopitectModule = _module("shapes")
 	if shapes and shapes.has_method("made_entry"):
 		var made: Dictionary = shapes.call("made_entry", node_name)
 		if not made.is_empty():
@@ -190,7 +209,7 @@ func thing_removed(node_name: String, snapshot: Dictionary, respawn: Dictionary,
 
 func _bring_back(node_name: String, snapshot: Dictionary, respawn: Dictionary) -> void:
 	if snapshot.has("made"):
-		var shapes: SlopitectModule = ctx["modules"].module("shapes")
+		var shapes: SlopitectModule = _module("shapes")
 		if shapes == null:
 			push_error("Slopitect tools: %s can't come back: the shapes module isn't loaded" % node_name)
 			return
@@ -205,6 +224,8 @@ func _bring_back(node_name: String, snapshot: Dictionary, respawn: Dictionary) -
 
 # A shape with a cut is made in the background, so its things wait for it.
 func _restore_when_back(node_name: String, states: Dictionary) -> void:
+	if _lib == null:
+		return  # finding the thing again needs lib
 	var waited := 0.0
 	while _thing(node_name) == null and waited < 5.0:
 		await get_tree().process_frame
@@ -213,7 +234,7 @@ func _restore_when_back(node_name: String, states: Dictionary) -> void:
 		push_error("Slopitect tools: %s didn't come back, so its joints, textures and the rest weren't put back" % node_name)
 		return
 	for module_name in states:
-		var module: SlopitectModule = ctx["modules"].module(module_name)
+		var module: SlopitectModule = _module(module_name)
 		if module and module.has_method("thing_restore"):
 			module.call("thing_restore", node_name, states[module_name])
 
@@ -223,14 +244,15 @@ func _take_again(node_name: String, remove: Dictionary) -> void:
 	thing_forget(node_name)
 
 
+# A shape or placed model by name (lib's world_node); without lib, a deleted
+# thing comes back without its joints, textures and the rest.
 func _thing(node_name: String) -> Node3D:
-	if node_name.is_empty() or node_name.validate_node_name() != node_name:
-		return null
-	var world: Node3D = ctx["world"]
-	var node := world.get_node_or_null(NodePath(node_name)) as Node3D
-	if node == null and world.has_node("PolyHaven"):
-		node = world.get_node("PolyHaven").get_node_or_null(NodePath(node_name)) as Node3D
-	return node
+	return _lib.world_node(node_name) if _lib else null
+
+
+# A module by name: lib's cached lookup, or the loader's without lib.
+func _module(module_name: String) -> SlopitectModule:
+	return _lib.module(module_name) if _lib else ctx["modules"].module(module_name)
 
 
 func _add(entry: Dictionary) -> void:
@@ -271,7 +293,7 @@ func _step(from: Array, to: Array, key: String, done: String) -> Dictionary:
 # --- Tools ---------------------------------------------------------------------------
 
 func _scan() -> void:
-	var save: SlopitectModule = ctx["modules"].module("save")
+	var save: SlopitectModule = _module("save")
 	var folder: String = save.call("folder") if save and save.has_method("folder") else ""
 	if folder != _world_folder:
 		if not _world_folder.is_empty() and not folder.is_empty() and not (_undo.is_empty() and _redo.is_empty()):
@@ -297,7 +319,7 @@ func _scan() -> void:
 	_tools = found
 	# Built again on a new or reloaded ui module too.
 	var ui := _ui()
-	var signature := JSON.stringify([_active, infos, _undo_label(), _redo.size(), _windows(), ui.get_instance_id() if ui != null else 0])
+	var signature := str([_active, infos, _undo_label(), _redo.size(), _windows(), ui.get_instance_id() if ui != null else 0].hash())
 	if signature != _signature:
 		_signature = signature
 		_build_panel(infos)
@@ -407,7 +429,14 @@ func _build_panel(infos: Dictionary) -> void:
 	elements.append(_undo_row(""))
 	_put(PANEL, "Tools", elements, {"toggle": "right_b", "menu": "Tools"})
 
-	# Each tool's own menu; the menus of tools that went are taken away.
+	# Each tool's own menu; the menus of tools that went are taken away. A
+	# menu that's hidden (nearly always: every change to the world changes
+	# its Undo button) waits until it opens, so a change costs no rebuilds
+	# of windows nobody is looking at (about 1.5 ms each on a PC).
+	var panels: Array = ctx["server"].run({"cmd": "ui_list"}).get("panels", [])
+	var shown := {}
+	for panel in panels:
+		shown[str(panel.get("id_panel", ""))] = panel.get("visible", false)
 	var wanted := {}
 	for id in ids:
 		wanted[_tool_panel(id)] = true
@@ -423,11 +452,21 @@ func _build_panel(infos: Dictionary) -> void:
 			_undo_row("u"),
 			_button("put_away", "Put it away" if id == _active else "Choose it", {"cmd": "tools_select", "tool": "" if id == _active else id}),
 		]
-		_put(_tool_panel(id), str(infos[id].get("label", id)).left(60), tool_elements, {})
-	for panel in ctx["server"].run({"cmd": "ui_list"}).get("panels", []):
+		var id_panel := _tool_panel(id)
+		var title := str(infos[id].get("label", id)).left(60)
+		if shown.get(id_panel, false) or not shown.has(id_panel):
+			_waiting.erase(id_panel)
+			_put(id_panel, title, tool_elements, {})  # open, or not made yet (a Tools button opens it)
+		elif _built.get(id_panel) != _signature_of(title, tool_elements, {}):
+			_waiting[id_panel] = [title, tool_elements]
+		else:
+			_waiting.erase(id_panel)
+	for panel in panels:
 		var id_panel := str(panel.get("id_panel", ""))
 		if id_panel.begins_with(TOOL_PANEL_PREFIX) and not wanted.has(id_panel):
 			ctx["server"].run({"cmd": "ui_remove", "id_panel": id_panel})
+			_built.erase(id_panel)
+			_waiting.erase(id_panel)
 
 
 func _tool_panel(id: String) -> String:
@@ -451,8 +490,19 @@ func _undo_row(prefix: String) -> Dictionary:
 
 
 # The windows that are tools: menu_info() with "tools": true. A window opens
-# in this menu's place, with a back arrow; a command runs.
+# in this menu's place, with a back arrow; a command runs. Asking every
+# module's menu_info() is most of a scan, and a scan follows every button
+# press, so with lib it's asked again only when a module comes, goes or
+# changes its info.
 func _windows() -> Array:
+	if _lib and not _windows_due:
+		return _windows_list
+	_windows_due = false
+	_windows_list = _windows_now()
+	return _windows_list
+
+
+func _windows_now() -> Array:
 	var out := []
 	var infos := []
 	for child in ctx["modules"].get_children():
@@ -470,15 +520,31 @@ func _windows() -> Array:
 	return out
 
 
-# Adds the panel the first time, then changes only its elements. A panel
-# from before the menus (laid out by "at") is made again as a column.
+func _signature_of(title: String, elements: Array, extra: Dictionary) -> int:
+	return [title, elements, extra].hash()
+
+
+# Adds the panel the first time, then changes only its elements, and only
+# when they changed. A panel from before the menus (laid out by "at") is
+# made again as a column.
 func _put(id_panel: String, title: String, elements: Array, extra: Dictionary) -> void:
+	var signature := _signature_of(title, elements, extra)
+	if _built.has(id_panel):
+		if _built[id_panel] == signature:
+			return
+		# Built by this module before, so it's a column: only its elements.
+		if ctx["server"].run({"cmd": "ui_update", "id_panel": id_panel, "elements": elements}).get("ok", false):
+			_built[id_panel] = signature
+			return
+		_built.erase(id_panel)  # removed meanwhile (ui_remove): made again below
 	var got: Dictionary = ctx["server"].run({"cmd": "ui_get", "id_panel": id_panel})
 	var visible := false
 	if got.get("ok", false):
 		if got["panel"].get("layout") == "column":
 			var updated: Dictionary = ctx["server"].run({"cmd": "ui_update", "id_panel": id_panel, "elements": elements})
-			if not updated.get("ok", false):
+			if updated.get("ok", false):
+				_built[id_panel] = signature
+			else:
 				push_error("Slopitect tools: %s could not be built: %s" % [id_panel, updated.get("error")])
 			return
 		visible = got["panel"].get("visible", false)
@@ -487,11 +553,12 @@ func _put(id_panel: String, title: String, elements: Array, extra: Dictionary) -
 		"chrome": true, "layout": "column", "visible": visible, "elements": elements}
 	panel.merge(extra)
 	var reply: Dictionary = ctx["server"].run(panel)
-	if not reply.get("ok", false):
+	if reply.get("ok", false):
+		_built[id_panel] = signature
+	else:
 		push_error("Slopitect tools: %s could not be built: %s" % [id_panel, reply.get("error")])
 
 
-# The window module, by either name (it may be renamed vrui).
+# The window module.
 func _ui() -> SlopitectModule:
-	var ui: SlopitectModule = ctx["modules"].module("vrui")
-	return ui if ui != null else ctx["modules"].module("ui")
+	return _module("vrui")
