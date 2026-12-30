@@ -83,6 +83,12 @@ func _process(delta: float) -> void:
 			continue
 		var p := c.global_position
 		var near := Vector2(p.x - at.x, p.z - at.z).length() < NEAR and absf(p.y - at.y) < 1.5
+		if not near:
+			# Away from the avatar neither gesture can count: forget them
+			# without working out the hand's place or reading its buttons.
+			_wave(hand, 0.0, false)
+			_hold[hand] = 0.0
+			continue
 		# Wave: the hand swings side to side near the avatar.
 		if _wave(hand, (ctx["camera"].global_transform.affine_inverse() * p).x, near) and _cool <= 0.0:
 			_avatar.set_state("wave", 2.5)

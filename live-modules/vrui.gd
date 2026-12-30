@@ -179,6 +179,8 @@ var _left: XRController3D
 var _right: XRController3D
 var _holders := {}  # id_panel -> Node3D
 var _save_queued := false  # ui.json is written at the end of the frame (_save)
+var _save_cache := {}  # id_panel -> [hash, its JSON text], so unchanged windows aren't encoded again
+var _save_task := -1  # the worker writing ui.json, or -1
 var _inputs := {}  # "panel/element" -> typed text (not saved)
 var _live_text := {}  # "panel/element" -> text set with set_text (not saved: it can be anything)
 var _focus := ""  # "panel/element" of the input box that typing goes to
@@ -288,6 +290,7 @@ func _tell(id_panel: String) -> void:
 # they are removed by hand when the module goes.
 func _exit_tree() -> void:
 	_save_now()  # a change made this frame isn't lost
+	wait_for_save()
 	for node in _holders.values() + [_ray, _laser, _home_ghost]:
 		if node and is_instance_valid(node):
 			node.queue_free()
@@ -297,7 +300,8 @@ func _exit_tree() -> void:
 # pointer_blocked only on a module called "ui"; this one is "vrui", so it
 # asks confirm itself as well.
 func _asking() -> bool:
-	var confirm: SlopitectModule = ctx["modules"].module("confirm")
+	# Asked every physics tick: lib keeps the module to hand when it's loaded.
+	var confirm: SlopitectModule = _lib.module("confirm") if _lib else ctx["modules"].module("confirm")
 	return confirm != null and confirm.has_method("asking") and confirm.call("asking")
 
 
@@ -1238,8 +1242,31 @@ func _element_update(request: Dictionary) -> Dictionary:
 	var checked := _check_panel(merged, false, true)
 	if checked.has("error"):
 		return {"ok": false, "error": checked["error"]}
+	var id_panel: String = merged["id_panel"]
+	var before := _find_in(panels[index]["elements"], target["id"])
+	var after := _find_in(checked["panel"]["elements"], target["id"])
 	panels[index] = checked["panel"]
-	return _changed(merged["id_panel"], {"ok": true, "element": _find_in(checked["panel"]["elements"], target["id"])})
+	if _only_text_changed(before, after) and _find_node(id_panel, after["id"]) is Label:
+		# Only the words of a text changed: its label takes them, and the
+		# panel isn't built again (a text's place doesn't hang on its words).
+		_save()
+		if not _live_text.has(id_panel + "/" + after["id"]):
+			_set_label_text(id_panel, after["id"], after["text"])
+		panel_changed.emit(id_panel)
+		_tell(id_panel)
+		return {"ok": true, "element": after}
+	return _changed(id_panel, {"ok": true, "element": after})
+
+
+# Whether an element is a text whose fields are all the same but "text".
+func _only_text_changed(before: Dictionary, after: Dictionary) -> bool:
+	if before.get("type") != "text" or after.get("type") != "text" or before.has("source") or after.has("source"):
+		return false
+	var a := before.duplicate()
+	var b := after.duplicate()
+	a.erase("text")
+	b.erase("text")
+	return a == b
 
 
 func _element_remove(request: Dictionary) -> Dictionary:
@@ -2981,9 +3008,40 @@ func _save_now() -> void:
 	if not _save_queued:
 		return
 	_save_queued = false
+	# Each window is turned into text only when it changed since the last
+	# save (most saves change one window of a dozen); the file is written
+	# on a worker so the frame doesn't wait for the disk.
+	var parts := PackedStringArray()
+	var seen := {}
+	for panel in panels:
+		var id_panel := String(panel["id_panel"])
+		var h: int = panel.hash()
+		var cached: Array = _save_cache.get(id_panel, [])
+		if cached.is_empty() or cached[0] != h:
+			cached = [h, JSON.stringify(panel, "  ")]
+			_save_cache[id_panel] = cached
+		parts.append(cached[1])
+		seen[id_panel] = true
+	for id_panel in _save_cache.keys():
+		if not seen.has(id_panel):
+			_save_cache.erase(id_panel)
+	wait_for_save()  # one write at a time, in order
+	_save_task = WorkerThreadPool.add_task(_write_save.bind(parts), false, "vrui ui.json")
+
+
+# Runs on a worker: writes ui.json from each window's text.
+func _write_save(parts: PackedStringArray) -> void:
+	var text := "[\n" + ",\n".join(parts) + "\n]"
 	var file := FileAccess.open(SAVE_PATH, FileAccess.WRITE)
 	if file == null:
 		push_error("Slopitect ui: could not save %s (%s)" % [SAVE_PATH, error_string(FileAccess.get_open_error())])
 		return
-	file.store_string(JSON.stringify(panels, "  "))
+	file.store_string(text)
 	file.close()
+
+
+# Waits until ui.json is on disk (for closing, and for tests that read it).
+func wait_for_save() -> void:
+	if _save_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_save_task)
+		_save_task = -1

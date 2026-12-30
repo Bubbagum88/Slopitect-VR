@@ -310,9 +310,13 @@ func _groups_of(names: Array) -> Array:
 	return found
 
 
+var _drawn_boxes := []
+
+
+# Runs each frame while the tool is chosen; the lines are made again only
+# when a box moves, changes size, or the selection changes.
 func _draw_outline() -> void:
 	var mesh := _outline.mesh as ImmediateMesh
-	mesh.clear_surfaces()
 	var boxes := []
 	if _chosen:
 		for n in _selection:
@@ -320,6 +324,10 @@ func _draw_outline() -> void:
 			if node and node.is_visible_in_tree():
 				boxes.append(_box(node).grow(0.015))
 	_outline.visible = not boxes.is_empty()
+	if boxes == _drawn_boxes and mesh.get_surface_count() > 0:
+		return
+	_drawn_boxes = boxes
+	mesh.clear_surfaces()
 	if boxes.is_empty():
 		return
 	mesh.surface_begin(Mesh.PRIMITIVE_LINES)

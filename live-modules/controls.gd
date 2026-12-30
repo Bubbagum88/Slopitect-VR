@@ -143,7 +143,7 @@ func speed_boost(times: float) -> void:
 # the trigger (trigger_touch) or the thumb on a button or the thumbstick
 # (thumb_touch); zero while the Yes / No window asks.
 func value(hand: String, value_name: String) -> float:
-	if not hand in ["left", "right"] or _asking():
+	if (hand != "left" and hand != "right") or _asking():  # many calls a frame: no list made each time
 		return 0.0
 	var controller := ctx[hand] as XRController3D
 	match value_name:
