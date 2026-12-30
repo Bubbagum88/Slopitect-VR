@@ -262,7 +262,6 @@ var _turn := 0.0
 var _pan := Vector2.ZERO        # metres on the table
 var _ui_due := {}               # panel -> true: redraw at the next chance
 var _ui_t := 0.0
-var _top_t := 0.0
 var _pick_slot := -1            # Build tab: the empty slot being filled
 var _sounds := {}
 var _drone := -1
@@ -1167,11 +1166,16 @@ func _enter() -> String:
 	return ""
 
 
-func _leave(_request: Dictionary) -> Dictionary:
+# The game stopped and kept, its windows put away (leaving its world).
+func _put_away() -> void:
 	_stop_game()
 	_save_game()
 	for p in PANELS:
 		_hide(p)
+
+
+func _leave(_request: Dictionary) -> Dictionary:
+	_put_away()
 	if _projects() == null:
 		_stage_off()
 		return {"ok": true}
@@ -1194,10 +1198,7 @@ func _on_world_changed(project: String, _folder: String) -> void:
 		_stage_on()
 		_show_if_idle.call_deferred()
 	else:
-		_stop_game()
-		_save_game()
-		for p in PANELS:
-			_hide(p)
+		_put_away()
 		_stage_off()
 
 
@@ -2809,19 +2810,27 @@ func _stage_off() -> void:
 		_bridge.queue_free()
 	_bridge = null
 	_holo = null
+	_forget_map_nodes()
+	_hover_ring = null
+	_pick_ring = null
+	_hover_label = null
+	set_process(false)
+
+
+# Lets go of the map's pieces (freed with the table or the hologram).
+func _forget_map_nodes() -> void:
 	_galaxy_node = null
 	_system_node = null
 	_star_mm = null
 	_hex_mm = null
 	_ship_mm = null
 	_lanes_mesh = null
-	_hover_ring = null
-	_pick_ring = null
-	_hover_label = null
+	_route_mesh = null
+	_alert_mm = null
+	_beams = null
 	_planet_nodes.clear()
 	_sys_ships.clear()
 	_hover = {}
-	set_process(false)
 
 
 # The table goes in front of you, its foot on the floor.
@@ -2969,18 +2978,7 @@ func _rebuild_map() -> void:
 	for c in _holo.get_children():
 		_holo.remove_child(c)
 		c.queue_free()
-	_galaxy_node = null
-	_system_node = null
-	_star_mm = null
-	_hex_mm = null
-	_ship_mm = null
-	_lanes_mesh = null
-	_route_mesh = null
-	_alert_mm = null
-	_beams = null
-	_planet_nodes.clear()
-	_sys_ships.clear()
-	_hover = {}
+	_forget_map_nodes()
 	_hover_ring = _ring_node(Color(1, 1, 1, 0.9), 0.022)
 	_pick_ring = _ring_node(Color(1.0, 0.85, 0.3, 1.0), 0.028)
 	_hover_label = Label3D.new()
@@ -3141,14 +3139,7 @@ func _refresh_galaxy() -> void:
 			pts.append(_star_local(b))
 			cols.append(c)
 			cols.append(c)
-	var mesh := ArrayMesh.new()
-	if not pts.is_empty():
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = pts
-		arrays[Mesh.ARRAY_COLOR] = cols
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
-	_lanes_mesh.mesh = mesh
+	_lanes_mesh.mesh = _lines_mesh(pts, cols)
 	_refresh_routes()
 	_refresh_alerts()
 	_refresh_ships()
@@ -3184,6 +3175,11 @@ func _refresh_routes() -> void:
 				cols.append(c)
 				cols.append(c)
 			at = nxt
+	_route_mesh.mesh = _lines_mesh(pts, cols)
+
+
+# Coloured lines (pairs of points), one draw; empty when there are none.
+func _lines_mesh(pts: PackedVector3Array, cols: PackedColorArray) -> ArrayMesh:
 	var mesh := ArrayMesh.new()
 	if not pts.is_empty():
 		var arrays := []
@@ -3191,7 +3187,7 @@ func _refresh_routes() -> void:
 		arrays[Mesh.ARRAY_VERTEX] = pts
 		arrays[Mesh.ARRAY_COLOR] = cols
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
-	_route_mesh.mesh = mesh
+	return mesh
 
 
 # A red ring on each system you can see where there was a fight lately.
@@ -3367,14 +3363,8 @@ func _orbit_line(r: float, color: Color) -> MeshInstance3D:
 	var cols := PackedColorArray()
 	cols.resize(pts.size())
 	cols.fill(color)
-	var arrays := []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = pts
-	arrays[Mesh.ARRAY_COLOR] = cols
-	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
 	var line := MeshInstance3D.new()
-	line.mesh = mesh
+	line.mesh = _lines_mesh(pts, cols)
 	line.material_override = _holo_material(1.0)
 	return line
 
@@ -3758,7 +3748,6 @@ func _process(delta: float) -> void:
 			if whole > 0:
 				_day_t -= whole
 				advance_days(whole)
-				_top_t += delta
 				_ships_due = true  # idle ships circle their star day by day
 		if _map_due:
 			_map_due = false
@@ -3998,11 +3987,7 @@ func _tone(notes: Array, seconds: float, decay: float, volume: float) -> AudioSt
 		var v := sin(TAU * float(notes[n]) * t) * exp(-decay * local) * minf(1.0, local / 0.004)
 		v *= minf(1.0, (seconds - t) / 0.01)
 		data.encode_s16(i * 2, clampi(int(v * volume * 32000.0), -32768, 32767))
-	var wav := AudioStreamWAV.new()
-	wav.format = AudioStreamWAV.FORMAT_16_BITS
-	wav.mix_rate = rate
-	wav.data = data
-	return wav
+	return _wav(data, rate)
 
 
 # A low noise burst (a ship breaking up): filtered noise, fading out.
@@ -4019,11 +4004,7 @@ func _rumble(seconds: float, decay: float, volume: float) -> AudioStreamWAV:
 		low += (rng.randf_range(-1.0, 1.0) - low) * 0.08
 		var v := (low * 2.5 + sin(TAU * 48.0 * t) * 0.4) * exp(-decay * t) * minf(1.0, t / 0.005)
 		data.encode_s16(i * 2, clampi(int(v * volume * 32000.0), -32768, 32767))
-	var wav := AudioStreamWAV.new()
-	wav.format = AudioStreamWAV.FORMAT_16_BITS
-	wav.mix_rate = rate
-	wav.data = data
-	return wav
+	return _wav(data, rate)
 
 
 # Four seconds of low hum that loops without a seam (whole cycles of each tone).
@@ -4041,13 +4022,19 @@ func _drone_wave() -> AudioStreamWAV:
 		for tone in tones:
 			v += sin(TAU * tone[0] * t) * tone[1]
 		data.encode_s16(i * 2, clampi(int(v * swell * 9000.0), -32768, 32767))
+	var wav := _wav(data, rate)
+	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	wav.loop_begin = 0
+	wav.loop_end = count
+	return wav
+
+
+# 16-bit mono samples as a sound.
+func _wav(data: PackedByteArray, rate: int) -> AudioStreamWAV:
 	var wav := AudioStreamWAV.new()
 	wav.format = AudioStreamWAV.FORMAT_16_BITS
 	wav.mix_rate = rate
 	wav.data = data
-	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
-	wav.loop_begin = 0
-	wav.loop_end = count
 	return wav
 
 
