@@ -136,7 +136,7 @@ func _on_changed(id_panel: String) -> void:
 
 
 func _on_module(module_name: String) -> void:
-	if module_name in ["vrui", "ui", "keyboard"]:
+	if module_name in ["vrui", "keyboard"]:
 		_check_soon()
 	if module_name == "chat":
 		_update_process.call_deferred()  # once it's in or out
