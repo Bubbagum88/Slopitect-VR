@@ -499,7 +499,14 @@ func _finger_tube(m: Dictionary, nails: Dictionary, skel: Skeleton3D, palm: int,
 func _finger_ring(g: Transform3D, s: float, r: float, joints: Array, chain: Array, radius: float, length: float) -> Dictionary:
 	var tint := TINT_BACK.lerp(TINT_TIP, smoothstep(length * 0.8, length, s))
 	return {"c": g * Vector3(0.0, 0.0, -s), "x": g.basis.x, "y": g.basis.y, "rx": r * 1.05, "ry": r * 0.92, "e": 2.2,
-		"bw": _blend(s, joints, chain, radius), "tint": tint, "palm_tint": smoothstep(0.002, 0.01, s)}  # no light patch where it meets the hand
+		"bw": _blend(s, joints, chain, radius), "tint": tint, "palm_tint": smoothstep(0.002, 0.01, s),  # no light patch where it meets the hand
+		"pad": _pad(s, length)}
+
+
+# How much of a fingertip's shape a point at s has: flatter under the nail,
+# a fuller pad underneath.
+func _pad(s: float, length: float) -> float:
+	return smoothstep(length * 0.7, length * 0.88, s)
 
 
 # The fine lines over a finger joint: rings close together, alternately
@@ -510,9 +517,11 @@ func _wrinkles(at: float, scale: float) -> Array:
 
 
 # Raises the back of a finger where it meets the hand, the knuckle.
+# Also shapes the fingertip: flatter on top, a fuller pad below.
 func _knuckle_bump(r: Dictionary, _x: float, y: float) -> Vector3:
 	var k: float = r.get("knuckle", 0.0)
-	return Vector3(0.0, k * 0.0018 * pow(maxf(y / r["ry"], 0.0), 3.0), 0.0) if k > 0.0 else Vector3.ZERO
+	var pad: float = r.get("pad", 0.0)
+	return Vector3(0.0, k * 0.0018 * pow(maxf(y / r["ry"], 0.0), 3.0) + y * pad * (-0.1 if y > 0.0 else 0.1), 0.0)
 
 
 # A finger's radius scale at s, from its profile and the rounded tip.
@@ -543,7 +552,7 @@ func _nail(m: Dictionary, g: Transform3D, bone: int, radius: float, tip_c: float
 			var fu := float(u) / NU * 2.0 - 1.0
 			var a := PI / 2.0 - fu * half
 			var lift := 1.0 + 0.1 * (1.0 - fu * fu) * (0.4 + 0.6 * sqrt(fv)) + 0.02
-			var p := Vector3(r * 1.05 * _spow(cos(a), 2.2) * lift, r * 0.92 * _spow(sin(a), 2.2) * lift, -s)
+			var p := Vector3(r * 1.05 * _spow(cos(a), 2.2) * lift, r * 0.92 * _spow(sin(a), 2.2) * lift * (1.0 - 0.1 * _pad(s, length)), -s)
 			_vert(m, g * p, _solid(bone), Color(smoothstep(0.72, 0.95, fv) * 0.8, 0.0, 0.0), finger)  # r: how far toward the free edge
 	for v in NV:
 		for u in NU:
