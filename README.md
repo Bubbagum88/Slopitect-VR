@@ -41,10 +41,10 @@ Working now:
   the headset's storage needs your Yes in the headset each time, and
   personal folders (photos, videos, downloads, documents) stay blocked.
 - **Voice** *(live modules `tts` and `vtt`, both working on the headset)*:
-  the agent's replies are read aloud through the headset's speech engine
+  the agent's replies are read aloud with sherpa-onnx and a Piper voice
   (heard on the Quest 1), and holding the left trigger turns what you say
-  into text with whisper.cpp on the headset itself (works, still slow), or
-  a service you choose.
+  into text with sherpa-onnx on the headset itself (about 0.1 s after you
+  let go).
 - **New code while you play** *(built, waiting on a headset test)*: the
   agent can write new modules that load into the running app, each only
   after you've seen the code and said Yes in the headset.
@@ -255,8 +255,8 @@ Files, questions, voice and live code:
 | `tts_set` | any of `speak_replies`, `rate`, `volume`, `tts_sherpa_voice` (a voice in `voices/`) | comfort settings, also in the headset's Settings window |
 | `tts_config` | any `tts_set` setting; `tts_sherpa_voice` may be any folder | from the PC only |
 | `vtt_status` | | whether hold-to-talk works, and what it heard last (the vtt live module) |
-| `vtt_set` | `send_to_agent` | a comfort setting, also in the Settings window |
-| `vtt_config` | any of `vtt_engine`, `vtt_local_model`, `vtt_url`, `vtt_key`, `vtt_model`, `vtt_language`, `send_to_agent` | PC only, see below |
+| `vtt_set` | `send_to_agent`, `min_hold` | comfort settings, also in the Settings window |
+| `vtt_config` | any of `vtt_sherpa_model`, `send_to_agent`, `min_hold` | PC only, see below |
 | `code_list` | | the live modules and their state |
 | `code_load` | `name` | loads `modules/NAME.gd` from the Slopitect folder after your Yes |
 | `code_unload`, `code_forget` | `name` | take one out; withdraw its Yes |
@@ -318,30 +318,14 @@ Any other Piper voice from the same
 page is another folder next to it, and the Settings window's Voice choice
 (or `tts_set tts_sherpa_voice`) picks among them. Speed and volume apply.
 
-Hold-to-talk turns what you say into text in one of three ways.
+Hold-to-talk turns what you say into text on the headset itself.
 
-**On the headset** (nothing you say leaves it): whisper.cpp, through
-[godot-whisper](https://github.com/appsinacup/godot-whisper), built into
-the APK. It needs a model file in the Slopitect folder. Download
-[ggml-tiny.en.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin)
-(about 78 MB, English) on the PC, then:
-
-```
-.\adb shell mkdir -p /sdcard/Slopitect/models
-.\adb push "C:\path\to\ggml-tiny.en.bin" /sdcard/Slopitect/models/
-```
-
-`"local"` is the default. A bigger model (`ggml-base.en.bin`, about 148 MB)
-hears better and takes longer; set `vtt_local_model` to its name. On the
-Quest 1 the first try took 22 s for 2 s of speech, before English was
-forced for English-only models and the work cut to the recording's length;
-how fast it is since isn't measured yet. Each try logs how long it took.
-
-**On the headset, while you talk** (`vtt_engine` `"sherpa"`; nothing you
-say leaves the headset): [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)'s
-Android library, built into the APK. It works on your words while you hold
-the trigger, so they should be ready about as soon as you let go (not yet
-tried on the headset). It needs a streaming model's folder in
+**On the headset, while you talk** (nothing you say leaves the headset):
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)'s Android library,
+built into the APK. It works on your words while you hold the trigger, so
+they are ready about as soon as you let go (about 0.1 s on the Quest 1
+with the 2023-06-21 mobile model). The whisper.cpp and web-service engines
+were removed on 2026-12-30; their settings are dropped when vtt.json is read. It needs a streaming model's folder in
 `/sdcard/Slopitect/models` (a transducer: `tokens.txt` and an encoder,
 decoder and joiner `.onnx`). The small English one,
 [sherpa-onnx-streaming-zipformer-en-20M-2023-02-17](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2),
@@ -351,7 +335,6 @@ unpacked on the PC and copied over:
 tar -xf "$env:USERPROFILE\Downloads\sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2" -C "$env:USERPROFILE\Downloads"
 .\adb shell mkdir -p /sdcard/Slopitect/models
 .\adb push "$env:USERPROFILE\Downloads\sherpa-onnx-streaming-zipformer-en-20M-2023-02-17" /sdcard/Slopitect/models/
-.\slopi.ps1 '{"cmd":"vtt_config","vtt_engine":"sherpa"}'
 ```
 
 Another model is another folder next to it; `vtt_sherpa_model` (from the
@@ -359,19 +342,6 @@ PC) says which one is used, like
 `'{"cmd":"vtt_config","vtt_sherpa_model":"models/sherpa-onnx-streaming-zipformer-en-2023-06-26"}'`.
 Each try logs one line with how long the model took to load and how long
 the words took after you let go.
-
-**Through a service** (`vtt_engine` `"web"`). For OpenAI's (paid), with its key in a text file:
-
-```
-.\slopi.ps1 (@{cmd="vtt_config"; vtt_engine="web"; vtt_url="https://api.openai.com/v1/audio/transcriptions"; vtt_key=(Get-Content "C:\path\to\openai key.txt" -Raw).Trim()} | ConvertTo-Json -Compress)
-```
-
-Or a free one on your own PC with [whisper.cpp](https://github.com/ggml-org/whisper.cpp)'s
-server (`whisper-server --host 0.0.0.0 --port 8080 -m <model>`), no key:
-
-```
-.\slopi.ps1 '{"cmd":"vtt_config","vtt_engine":"web","vtt_url":"http://192.168.1.50:8080/inference"}'
-```
 
 Then hold the left trigger, talk, and let go: the words go into the chat
 window's input box (it opens if it's hidden) for you to check and Send

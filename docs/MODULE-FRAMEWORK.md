@@ -144,8 +144,8 @@ seen on the headset yet.
 | vrui | Batch 2 (signals only; its own polling comes later). `panel_shown(id_panel, on)`, `page_changed(id_panel, page)`, `panel_changed(id_panel)`, `focus_changed`. PC (zz_vrui, 8) |
 | keyboard | Batch 2b. No 0.25 s check: looks again when a window opens, closes or changes, the focus moves, the terminal switches mode, or a module comes or goes. PC (zz_keyboard, 10) |
 | terminal | Batch 2b. `mode_changed(mode)`; no 0.25 s window check; Chat mode follows chat.gd's `transcript_changed`, and reads the agent itself only when chat.gd isn't loaded; idle otherwise. PC (zz_terminal, 9) |
-| chat | Batch 2b. `transcript_changed`; refills its window on vrui loading or its panel changing, not every second. Still reads agent_status twice a second: the agent has no signals (an APK change). PC (zz_chat, 4) |
-| tts | Batch 2b. Sound files checked only while there's speech to write or play; tells Settings when a value changes. Still reads the agent's replies twice a second (APK). PC (zz_voice) |
+| chat | Batch 2b. `transcript_changed`; refills its window on vrui loading or its panel changing, not every second. Still reads agent_status twice a second (the agent has no signals, an APK change), on a timer since 2026-12-30: nothing per frame. PC (zz_chat, 5) |
+| tts | Batch 2b. Runs per frame only while there's speech to make or play (2026-12-30); tells Settings when a value changes. Still reads the agent's replies twice a second (APK), on a timer, and not at all with speak_replies off. PC (zz_voice) |
 | vtt | Batch 2b. Runs only while you talk, while words are turned into text, and until the hand menu shows the line; tells Settings when a value changes. PC (zz_voice, 8) |
 | settings | Batch 2. No 1 s scan: draws when the window opens, and while open when a module comes, goes or calls `lib.touch(self)`. Modules with settings must call `lib.touch(self)` when a value changes outside the window (hands does; controls, avatar, tts, vtt, vrui, joints, agent_settings still to do). PC (zz_settings, 13) |
 | library | Batch 2. Tabs through `page_changed`; runs only while a model waits for its download. PC (zz_library, 0 failed) |
@@ -155,7 +155,7 @@ seen on the headset yet.
 | controls | Batch 3. confirm and landscape kept at hand (they were looked up several times a frame); tells Settings when move settings change. Walking and turning read the sticks every frame: that's input. PC (zz_controls, 7) |
 | avatar | Batch 3. tts kept at hand (it was looked up every frame). Still reads agent_status twice a second (APK). PC (old test, all pass) |
 | holster | Batch 3. Off without an avatar; no per-frame lookups. PC (old test, 35) |
-| memory | Batch 3. Follows projects' `project_changed` instead of reading projects' own file (one owner per piece of data). Still reads agent_status (APK). PC (zz_memory, zz_memory_world, 4) |
+| memory | Batch 3. Follows projects' `project_changed` instead of reading projects' own file (one owner per piece of data). Still reads agent_status (APK), on timers since 2026-12-30: nothing per frame. PC (zz_memory, zz_memory_world, 4) |
 | net | Batch 3b. Folder and saving through lib; `downloads/` made in `lib_ready`, `net_fetch` waits for lib. The allowed hosts still load in `setup()` so the safety list is never at its default. PC (zz_net, 10, no network) |
 | assets | Batch 3b. Its models folder is made in `lib_ready` (no copied Slopitect-folder path); `assets_get` and `assets_place` wait for lib; tools found through lib. PC (zz_assets, 9, no network) |
 | aimsg | Batch 3b. Its size loads and saves through lib's JSON helpers, once lib is there (the defaults until then). PC (zz_aimsg, 7) |

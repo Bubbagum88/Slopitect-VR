@@ -35,8 +35,8 @@ extends SlopitectModule
 # the headset; the agent using terminal_run is still held to its own
 # allowed tools for everything the line runs.
 #
-# Needs vrui.gd or ui.gd for its window; without either the terminal_*
-# commands still work.
+# Needs vrui.gd for its window; without it the terminal_* commands still
+# work.
 
 const PANEL := "terminal"
 const CHAT_PANEL := "chat"  # the agent's own window (chat.gd fills it); Chat mode stands in for it
@@ -47,7 +47,7 @@ const MAX_LINES := 400  # scrollback kept
 # prompt= or quotes.
 const TEXT_FIELDS := {"agent_ask": "prompt", "tts_say": "text", "avatar_say": "text", "ui_type": "text",
 	"terminal_type": "text", "memory_note": "text", "memory_search": "query", "assets_search": "query"}
-const SCROLL_CHARS := 4000  # the most a text element holds (ui.gd's MAX_TEXT)
+const SCROLL_CHARS := 4000  # the most a text element holds (vrui.gd's MAX_TEXT)
 const MAX_LINE := 400  # characters in the line being typed
 const MAX_HISTORY := 50
 const FONT := 24
@@ -63,7 +63,7 @@ const ASK_POLL_SECONDS := 0.5
 var _line := ""
 var _shift := false
 var _screen: PackedStringArray = []  # printed lines, oldest first
-var _scroll := 0  # lines up from the newest (the plain window; the new ui.gd keeps its own)
+var _scroll := 0  # lines up from the newest (without vrui; vrui's text area keeps its own)
 var _history: PackedStringArray = []  # lines run, oldest first
 var _history_at := -1  # -1: not stepping through the history
 var _last_run := ""  # the last line run and its reply, for Ask
@@ -136,7 +136,7 @@ func _on_changed(id_panel: String) -> void:
 
 
 func _on_module(module_name: String) -> void:
-	if module_name in ["vrui", "ui", "keyboard"]:
+	if module_name in ["vrui", "keyboard"]:
 		_check_soon()
 	if module_name == "chat":
 		_update_process.call_deferred()  # once it's in or out
@@ -170,7 +170,7 @@ func _exit_tree() -> void:
 		ctx["server"].run({"cmd": "ui_remove", "id_panel": PANEL})
 
 
-# A tile on the Menu bar, when ui.gd has a launcher; "tools" also lists it
+# A tile on the Menu bar (vrui.gd); "tools" also lists it
 # in the Tools menu.
 func menu_info() -> Dictionary:
 	return {"id": "terminal", "label": "Terminal", "order": 50, "panel": PANEL, "tools": true}
@@ -194,8 +194,8 @@ func _process(delta: float) -> void:
 			_check_ask()
 
 
-# ui.gd can be loaded after this module, or reloaded, and ui_reset takes
-# the window away; it's built again on whichever ui.gd is there.
+# vrui.gd can be loaded after this module, or reloaded, and ui_reset takes
+# the window away; it's built again then.
 # The agent's own window shows the same conversation as Chat mode, so there
 # is one chat window: whatever opens the agent's (its button, its Menu tile)
 # opens this one in Chat mode instead, or closes it if it's showing the chat.
@@ -240,13 +240,9 @@ func _has_panel() -> bool:
 	return false
 
 
-# The window module: vrui.gd if it's loaded and is the panel module (the old
-# vrui draft has no set_text and no ui_* commands), else ui.gd.
+# The window module (vrui.gd), or null while it isn't loaded.
 func _ui() -> SlopitectModule:
-	var vrui: SlopitectModule = ctx["modules"].module("vrui")
-	if vrui != null and vrui.has_method("set_text"):
-		return vrui
-	return ctx["modules"].module("ui")
+	return ctx["modules"].module("vrui")
 
 
 # --- Running a line ------------------------------------------------------------------
@@ -439,15 +435,14 @@ func _print(text: String) -> void:
 	_show_screen()
 
 
-# The new ui.gd (the vrui look) has a scrolling text area that wraps and
-# keeps to the newest lines by itself; with an older one, the terminal
-# wraps and scrolls its screen itself.
+# vrui's scrolling text area wraps and keeps to the newest lines by itself;
+# without vrui (terminal_status, terminal_scroll) the terminal wraps and
+# scrolls its screen itself.
 func _scrolling_ui() -> bool:
-	var ui := _ui()
-	return ui != null and ui.has_method("scroll_text")
+	return _ui() != null
 
 
-# Lines wrapped to COLS, for the older ui.gd.
+# Lines wrapped to COLS, for when there's no window to wrap them.
 func _wrapped(lines: PackedStringArray = _screen) -> PackedStringArray:
 	var wrapped := PackedStringArray()
 	for raw in lines:
@@ -482,7 +477,7 @@ func _show_screen() -> void:
 
 func _show_lines(lines: PackedStringArray) -> void:
 	if _scrolling_ui():
-		# The newest lines that fit in a text element; ui.gd wraps them.
+		# The newest lines that fit in a text element; vrui wraps them.
 		var text := "\n".join(lines).right(SCROLL_CHARS)
 		var first := text.find("\n")
 		if text.length() == SCROLL_CHARS and first != -1:
@@ -560,13 +555,8 @@ func _show_line() -> void:
 
 func _set_text(id_element: String, text: String) -> void:
 	var ui := _ui()
-	if ui == null:
-		return
-	if ui.has_method("set_text"):
+	if ui != null:
 		ui.call("set_text", PANEL, id_element, text)
-	else:
-		# An older ui.gd: change the element (it redraws the window).
-		ctx["server"].run({"cmd": "ui_element_update", "id_panel": PANEL, "id_element": id_element, "text": text})
 
 
 # --- Typing and the tools --------------------------------------------------------------
@@ -798,7 +788,7 @@ func _status(_request: Dictionary) -> Dictionary:
 # --- The window ----------------------------------------------------------------------
 
 # The screen on top, the line being typed, the keyboard, and the tools in a
-# column on the right. The window's place is kept by ui.gd; this only adds it
+# column on the right. The window's place is kept by vrui.gd; this only adds it
 # the first time and replaces its elements after.
 func _build_panel() -> void:
 	var chat := _mode == "chat"
@@ -846,7 +836,7 @@ func _build_panel() -> void:
 		elements.append({"type": "text", "id": "state", "at": [0, line_y + 0.042], "width": width, "font_size": 20,
 			"color": "#5f9f6a", "mono": true, "source": {"cmd": "agent_status", "field": "status_line"}})
 	if _scrolling_ui():
-		# The new ui.gd's text area: it wraps, clips at its box and keeps
+		# vrui's text area: it wraps, clips at its box and keeps
 		# to the newest lines, and Up / Down scroll it.
 		elements[1]["height"] = screen_height - 0.02
 		elements[1]["scroll"] = true

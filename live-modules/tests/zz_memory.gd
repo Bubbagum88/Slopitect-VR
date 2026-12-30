@@ -29,6 +29,7 @@ func _run() -> void:
 	if mem == null:
 		get_tree().quit(1)
 		return
+	_check("nothing per frame (timers read the agent and save)", not mem.is_processing())
 	if OS.get_environment("PHASE") == "3":
 		await _phase3(mem)
 	elif OS.get_environment("PHASE") == "2":

@@ -73,8 +73,8 @@ var _global := {}
 var _world := {}
 var _world_name := ""
 var _dirty := {}  # "global" / the world's name -> true
-var _save_timer := 0.0
-var _poll_timer := 0.0
+var _save_timer: Timer  # one shot: started by the first change, saves SAVE_DELAY later
+var _poll_timer: Timer  # reads the agent's events (POLL_BUSY / POLL_IDLE)
 var _seen: Array = []  # the agent's events already read
 var _was_busy := false
 var _open = null  # the exchange in progress, or null
@@ -82,6 +82,15 @@ var _patterns: Array = []  # [RegEx, replacement]
 
 
 func setup() -> String:
+	# Nothing runs per frame: one timer reads the agent, another saves.
+	_save_timer = Timer.new()
+	_save_timer.one_shot = true
+	_save_timer.wait_time = SAVE_DELAY
+	_save_timer.timeout.connect(_save_all)
+	add_child(_save_timer)
+	_poll_timer = Timer.new()
+	_poll_timer.timeout.connect(_poll_agent)
+	add_child(_poll_timer)
 	if DirAccess.make_dir_recursive_absolute(FOLDER + "/worlds") != OK:
 		return "memory can't make its folder %s" % FOLDER
 	_load_config()
@@ -99,18 +108,8 @@ func setup() -> String:
 	var agent := _agent_status()
 	_seen = agent.get("events", [])  # events from before it loaded aren't recorded
 	_was_busy = agent.get("busy", false)
+	_poll_timer.start(POLL_BUSY if _was_busy else POLL_IDLE)
 	return ""
-
-
-func _process(delta: float) -> void:
-	_poll_timer -= delta
-	if _poll_timer <= 0.0:
-		_poll_timer = POLL_BUSY if _was_busy else POLL_IDLE
-		_poll_agent()
-	if not _dirty.is_empty():
-		_save_timer -= delta
-		if _save_timer <= 0.0:
-			_save_all()
 
 
 func _notification(what: int) -> void:
@@ -121,6 +120,10 @@ func _notification(what: int) -> void:
 
 
 func _exit_tree() -> void:
+	if _poll_timer.timeout.is_connected(_poll_agent):
+		_poll_timer.timeout.disconnect(_poll_agent)
+	if _save_timer.timeout.is_connected(_save_all):
+		_save_timer.timeout.disconnect(_save_all)
 	_close_exchange()
 	_save_all()
 	# Its tools are gone, so the agent shouldn't be told to use them.
@@ -148,6 +151,8 @@ func _poll_agent() -> void:
 	var busy: bool = status.get("busy", false)
 	if _was_busy and not busy:
 		_close_exchange()
+	if busy != _was_busy:
+		_poll_timer.start(POLL_BUSY if busy else POLL_IDLE)
 	_was_busy = busy
 
 
@@ -561,7 +566,7 @@ func _read_scope(path: String) -> Dictionary:
 
 func _touch(scope_name: String) -> void:
 	if _dirty.is_empty():
-		_save_timer = SAVE_DELAY
+		_save_timer.start()
 	_dirty[scope_name] = true
 
 
@@ -575,6 +580,7 @@ func _save_all() -> void:
 		if not problem.is_empty():
 			push_error("Slopitect memory: " + problem)
 	_dirty.clear()
+	_save_timer.stop()
 
 
 # Written to a temporary file first, so a save cut short never replaces a good one.

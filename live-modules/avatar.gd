@@ -88,7 +88,6 @@ const DEFAULT_THEME := {
 	"panel": Color(0.97, 0.97, 0.95),
 	"border": Color(0.15, 0.15, 0.18),
 	"text": Color(0.08, 0.08, 0.1),
-	"accent": Color(0.97, 0.97, 0.95),
 }
 
 # Built-in outfits. Positions are relative to the middle of the body, in
@@ -156,6 +155,7 @@ var _state_left := 0.0  # seconds until the state goes back to idle; 0 keeps it
 var _emotion := "neutral"
 var _emotion_left := 0.0
 var _face := EMOTIONS["neutral"].duplicate()  # eases toward the emotion's face
+var _face_settled := ""  # the emotion _face has reached (no easing needed until it changes)
 var _outfit := "none"
 var _outfit_top := BODY_SIZE / 2.0
 var _custom_outfits := {}
@@ -447,10 +447,22 @@ func _animate_face(delta: float, state: String) -> void:
 	var emotion := _emotion
 	if emotion == "neutral" and state == "happy":
 		emotion = "happy"
-	var target: Dictionary = EMOTIONS[emotion]
-	var blend := clampf(delta * 8.0, 0.0, 1.0)
-	for key in target:
-		_face[key] = lerpf(_face[key], target[key], blend)
+	if emotion != _face_settled:
+		# Ease each part toward the face; once all have arrived, nothing is
+		# eased again until the emotion changes.
+		var target: Dictionary = EMOTIONS[emotion]
+		var blend := clampf(delta * 8.0, 0.0, 1.0)
+		var arrived := true
+		for key in target:
+			var goal: float = target[key]
+			var now := lerpf(_face[key], goal, blend)
+			if absf(now - goal) < 0.0005:
+				now = goal
+			else:
+				arrived = false
+			_face[key] = now
+		if arrived:
+			_face_settled = emotion
 
 	# Blink every few seconds.
 	_next_blink -= delta
@@ -668,16 +680,12 @@ func _show_page() -> void:
 
 func _theme() -> Dictionary:
 	var colours := DEFAULT_THEME.duplicate()
-	var ui = ctx["modules"].module("vrui")
-	if ui == null or not ui.has_method("theme"):
-		ui = ctx["modules"].module("ui")  # before the rename to vrui (or the old vrui draft)
-	if ui != null and ui.has_method("theme"):
-		var theme: Dictionary = ui.theme()
+	var ui: SlopitectModule = ctx["modules"].module("vrui")
+	if ui != null:
+		var theme: Dictionary = ui.call("theme")
 		for key in colours:
 			if theme.get(key) is Color:
 				colours[key] = theme[key]
-		if theme.get("panel") is Color and not theme.get("accent") is Color:
-			colours["accent"] = theme["panel"]
 	return colours
 
 
