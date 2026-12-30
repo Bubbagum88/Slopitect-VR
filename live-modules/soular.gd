@@ -640,16 +640,25 @@ func _build_top() -> void:
 		"action": {"cmd": "soular_do", "act": "show"}})
 	els.append({"type": "text", "id": "res", "text": _res_line(0), "at": [0.0, -0.035], "width": w})
 	var place := _panel_place(0.0, -0.75, 1.62)
+	# The date and resources are left out of the comparison: they change
+	# every day and go through _update_top_line, not a rebuilt panel.
+	var key := els.duplicate(true)
+	key[0]["text"] = ""
+	key[-1]["text"] = ""
 	if _panel_exists(TOP):
-		if _drawn.get(TOP) == [els]:
+		if _drawn.get(TOP) == [key]:
+			_update_top_line()
 			return
 		_run({"cmd": "ui_update", "id_panel": TOP, "elements": els})
-		_drawn[TOP] = [els.duplicate(true)]
+		_drawn[TOP] = [key]
 	else:
-		_drawn.erase(TOP)
-		var request := {"cmd": "ui_add", "id_panel": TOP, "title": TITLE, "size": [TOP_SIZE.x, TOP_SIZE.y], "chrome": false, "visible": true, "scale": 1.3}
+		var request := {"cmd": "ui_add", "id_panel": TOP, "title": TITLE, "size": [TOP_SIZE.x, TOP_SIZE.y], "chrome": false, "visible": true, "scale": 1.3,
+			"elements": els}
 		request.merge(place)
-		_run(request)
+		if _run(request).get("ok", false):
+			_drawn[TOP] = [key]
+		else:
+			_drawn.erase(TOP)
 	_top_texts.clear()
 	_update_top_line()  # the live date and resources over what was just drawn
 
@@ -2087,6 +2096,12 @@ func _day() -> void:
 			_work_planet(e, c[0], c[1])
 	if day % MONTH == 0:
 		_month()
+	# Each rival plans once a month too, but on its own day (rival 1 on the
+	# month's first day, rival 2 on the second...), so the month's end isn't
+	# one long frame of every rival thinking at once.
+	var thinker := day % MONTH
+	if day > MONTH and thinker > 0 and thinker < empires.size() and empires[thinker]["ai"]:
+		_think(thinker)
 	if day % YEAR == 0:
 		_save_game(false, true)
 
@@ -2246,8 +2261,6 @@ func _month() -> void:
 			empires[e]["res"][r] = maxf(0.0, float(empires[e]["res"][r]) + float(inc[r]))
 		empires[e]["trade_last"] = float(empires[e].get("trade", 0.0))
 		empires[e]["trade"] = 0.0
-		if empires[e]["ai"]:
-			_think(e)
 	_due(TOP)
 	month_passed.emit(day)
 
@@ -3099,11 +3112,19 @@ func _make_galaxy() -> void:
 func _refresh_galaxy() -> void:
 	if _star_mm == null:
 		return
-	var mm := _star_mm.multimesh
-	var hm := _hex_mm.multimesh
-	for s in stars.size():
-		var k := _known(0, s)
-		var info: Dictionary = STAR_KINDS[stars[s]["kind"]]
+	# Every star and owner hex written into two buffers and handed over at
+	# once (one call each, not two per star). A row-major 3x4 transform,
+	# then the colour, per instance.
+	var known: PackedByteArray = empires[0]["known"]
+	var n := stars.size()
+	var sbuf := PackedFloat32Array()
+	sbuf.resize(n * 16)
+	var hbuf := PackedFloat32Array()
+	hbuf.resize(n * 16)  # zeros: a hex shrunk to nothing
+	for s in n:
+		var k := int(known[s])
+		var star: Dictionary = stars[s]
+		var info: Dictionary = STAR_KINDS[star["kind"]]
 		var col: Color = info["color"]
 		var size: float = STAR_SIZE * float(info["r"])
 		if k == 0:
@@ -3111,24 +3132,44 @@ func _refresh_galaxy() -> void:
 			size *= 0.75
 		elif k == 1:
 			col = col.darkened(0.35)
-		mm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3.ONE * size), _star_local(s)))
-		mm.set_instance_color(s, col)
-		var owner: int = stars[s]["owner"]
+		var p: Vector2 = star["pos"]
+		var x := p.x * HOLO_R
+		var z := p.y * HOLO_R
+		var o := s * 16
+		sbuf[o] = size
+		sbuf[o + 3] = x
+		sbuf[o + 5] = size
+		sbuf[o + 10] = size
+		sbuf[o + 11] = z
+		sbuf[o + 12] = col.r
+		sbuf[o + 13] = col.g
+		sbuf[o + 14] = col.b
+		sbuf[o + 15] = col.a
+		var owner: int = star["owner"]
 		if owner >= 0 and k > 0:
 			var hc: Color = empires[owner]["color"]
 			hc.a = 1.0
-			hm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3(0.055, 1, 0.055)), _star_local(s) + Vector3(0, -0.015, 0)))
-			hm.set_instance_color(s, hc * 0.6)
-		else:
-			hm.set_instance_transform(s, Transform3D(Basis().scaled(Vector3.ZERO), Vector3.ZERO))
+			hc *= 0.6
+			hbuf[o] = 0.055
+			hbuf[o + 3] = x
+			hbuf[o + 5] = 1.0
+			hbuf[o + 7] = -0.015
+			hbuf[o + 10] = 0.055
+			hbuf[o + 11] = z
+			hbuf[o + 12] = hc.r
+			hbuf[o + 13] = hc.g
+			hbuf[o + 14] = hc.b
+			hbuf[o + 15] = hc.a
+	_star_mm.multimesh.buffer = sbuf
+	_hex_mm.multimesh.buffer = hbuf
 	var pts := PackedVector3Array()
 	var cols := PackedColorArray()
 	for a in stars.size():
 		for b in stars[a]["lanes"]:
 			if b < a:
 				continue
-			var ka := _known(0, a)
-			var kb := _known(0, b)
+			var ka := int(known[a])
+			var kb := int(known[b])
 			if ka == 0 and kb == 0:
 				continue
 			var c := Color(0.3, 0.7, 1.0) * (0.9 if ka > 0 and kb > 0 else 0.4)
@@ -3818,22 +3859,25 @@ func _save_game(_always := false, in_background := false) -> String:
 		var wars := []
 		for o in e["war"]:
 			wars.append([o, e["war"][o]])
-		es.append({"name": e["name"], "color": e["color"].to_html(false), "climate": e["climate"], "home": e["home"], "res": e["res"], "ai": e["ai"],
+		es.append({"name": e["name"], "color": e["color"].to_html(false), "climate": e["climate"], "home": e["home"], "res": e["res"].duplicate(), "ai": e["ai"],
 			"known": Marshalls.raw_to_base64(e["known"]), "war": wars, "trade": e.get("trade", 0.0), "trade_last": e.get("trade_last", 0.0)})
 	var st := []
 	for s in stars.size():
 		var ps := []
 		for pl in stars[s]["planets"]:
-			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"],
-				"building": pl.get("building", {}), "yard": pl.get("yard", {}), "capital": pl.get("capital", false),
+			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"].duplicate(),
+				"building": pl.get("building", {}).duplicate(true), "yard": pl.get("yard", {}).duplicate(true), "capital": pl.get("capital", false),
 				"platforms": pl.get("platforms", 0.0), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0),
-				"integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}), "hit": pl.get("hit", -1)})
+				"integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}).duplicate(true), "hit": pl.get("hit", -1)})
 		st.append({"owner": stars[s]["owner"], "anomaly": stars[s]["anomaly"], "planets": ps})
+	# Everything above is new or copied, so only the ships, log and alerts
+	# need copying for the background writer (not a deep copy of it all).
 	var data := {"version": SAVE_VERSION, "seed": game_seed, "size": size_name, "shape": shape, "day": day, "speed": speed,
-		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships, "log": log_lines, "view": view, "view_star": view_star, "alerts": _alerts}
+		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships.duplicate(true), "log": log_lines.duplicate(), "view": view,
+		"view_star": view_star, "alerts": _alerts.duplicate(true)}
 	DirAccess.make_dir_recursive_absolute(_save_path.get_base_dir())
 	if in_background:
-		_save_task = WorkerThreadPool.add_task(_write_in_background.bind(_save_path, data.duplicate(true)), false, "SOUL-ar save")
+		_save_task = WorkerThreadPool.add_task(_write_in_background.bind(_save_path, data), false, "SOUL-ar save")
 		return ""
 	return _lib.write_json(_save_path, data)
 
