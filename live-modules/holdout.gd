@@ -325,6 +325,11 @@ const BODY_R := 0.25
 const RISE_TIME := 1.2
 const CLIMB_TIME := 1.0
 const DIE_TIME := 1.4
+# The dead's states, grouped (consts, so no list is made per zombie per frame).
+const WALKING := ["chase", "approach"]           # sway as they walk
+const CROWDING := ["chase", "approach", "tear"]   # push apart
+const SWIPING := ["tear", "chase"]                # can swipe at you
+const OUT_OF_REACH := ["dying", "rise", "climb"]  # the knife misses them
 const ROUND_BREAK := 9.0
 const FIRST_BREAK := 3.0
 const KNIFE_SPEED := 2.4         # m/s the left hand must swing
@@ -349,6 +354,8 @@ var guns: Array = []             # [{"id", "mag", "reserve"}]
 var gun_index := 0
 var tonics: Array = []
 var open_rooms := {"cabin": true}   # set from the map at each start
+var _boxes := []                 # _allowed_boxes(), kept until the rooms change
+var _boxes_for := 0              # the map and open rooms they were made for
 var planks := {}                 # window id -> boards on it
 var results := {}
 var power := false
@@ -1473,7 +1480,12 @@ func _max_health() -> float:
 
 
 # The rooms you may stand in (open ones), less a margin, and the open doorways.
+# Made again only when the map or the open rooms change, not every frame.
 func _allowed_boxes() -> Array:
+	var key := open_rooms.hash() ^ String(settings["map"]).hash()
+	if key == _boxes_for:
+		return _boxes
+	_boxes_for = key
 	var boxes := []
 	for room in open_rooms:
 		var r: Array = _map["rooms"][room]
@@ -1482,6 +1494,7 @@ func _allowed_boxes() -> Array:
 		if open_rooms.has(d["rooms"][0]) and open_rooms.has(d["rooms"][1]):
 			var w := DOOR_W / 2.0 - MARGIN
 			boxes.append(Rect2(d["at"][0] - w, d["at"][1] - w, 2.0 * w, 2.0 * w).grow(MARGIN * 1.5))
+	_boxes = boxes
 	return boxes
 
 
@@ -1624,13 +1637,8 @@ func _process(delta: float) -> void:
 		_down_t -= delta
 		if _down_t <= 0.0:
 			_get_up()
-	for e in effects.keys():
-		effects[e] -= delta
-		if effects[e] <= 0.0:
-			effects.erase(e)
-			_update_hud()
-	if not effects.is_empty() and int(effects.values().max() * 4.0) != int((effects.values().max() + delta) * 4.0):
-		_update_hud()  # the countdown, four times a second
+	if not effects.is_empty():
+		_effects_frame(delta)
 	if _sign_left > 0.0:
 		_sign_left -= delta
 		_sign.visible = _sign_left > 0.0
@@ -1642,6 +1650,20 @@ func _process(delta: float) -> void:
 		_boom.visible = _boom_left > 0.0
 	if _flash and _flash.visible and _cooldown < _rate() - 0.05:
 		_flash.visible = false
+
+
+# The drops' effects count down; the wrist shows it four times a second.
+func _effects_frame(delta: float) -> void:
+	var longest := 0.0
+	for e in effects.keys():
+		effects[e] -= delta
+		if effects[e] <= 0.0:
+			effects.erase(e)
+			_update_hud()
+		else:
+			longest = maxf(longest, effects[e])
+	if longest > 0.0 and int(longest * 4.0) != int((longest + delta) * 4.0):
+		_update_hud()
 
 
 # --- Rounds ----------------------------------------------------------------------------
@@ -1827,7 +1849,7 @@ func _move_dead(delta: float, you: Vector3) -> void:
 					continue
 		# A swipe: it rears back for SWING_TIME, then lunges; it only lands if
 		# you're still in reach then.
-		if z["state"] in ["tear", "chase"] and z["snare"] <= 0.0:
+		if z["state"] in SWIPING and z["snare"] <= 0.0:
 			z["cd"] -= delta
 			var reach: float = (z["pos"] as Vector3).distance_to(you_flat)
 			if z["swing"] >= 0.0:
@@ -2031,8 +2053,8 @@ func _path_step(field: PackedInt32Array, from: Vector3) -> Vector3:
 	var x := i % _gw
 	var z := i / _gw
 	var best := i
-	for dz in [-1, 0, 1]:
-		for dx in [-1, 0, 1]:
+	for dz in range(-1, 2):
+		for dx in range(-1, 2):
 			var nx: int = x + dx
 			var nz: int = z + dz
 			if (dx == 0 and dz == 0) or nx < 0 or nz < 0 or nx >= _gw or nz >= _gh:
@@ -2121,11 +2143,11 @@ func _walk_to(z: Dictionary, spot: Vector3, speed: float, delta: float) -> bool:
 func _spread_out() -> void:
 	for i in _zombies.size():
 		var a: Dictionary = _zombies[i]
-		if not a["state"] in ["chase", "approach", "tear"]:
+		if not a["state"] in CROWDING:
 			continue
 		for j in range(i + 1, _zombies.size()):
 			var b: Dictionary = _zombies[j]
-			if not b["state"] in ["chase", "approach", "tear"]:
+			if not b["state"] in CROWDING:
 				continue
 			var d: Vector3 = b["pos"] - a["pos"]
 			d.y = 0.0
@@ -2180,7 +2202,7 @@ func _window(id: String) -> Dictionary:
 func _place_zombie(z: Dictionary) -> void:
 	if _zombie_mm == null:
 		return
-	var sway := sin(z["phase"]) * 0.08 if z["state"] in ["chase", "approach"] else 0.0
+	var sway := sin(z["phase"]) * 0.08 if z["state"] in WALKING else 0.0
 	var lean := 0.0  # the swipe: back as it winds up, forward as it lunges, then up again
 	var sw: float = z.get("swing", -1.0)
 	if sw >= 0.0:
@@ -2466,7 +2488,7 @@ func _toll(from: Vector3, ahead: Vector3, spec: Dictionary) -> bool:
 			continue
 		any = true
 		_damage(z, spec["damage"] * (1.0 - 0.5 * d / reach), false, {"pierce": 1})
-		if z["state"] in ["chase", "approach"]:
+		if z["state"] in WALKING:
 			var push := Vector3(to.x, 0, to.z).normalized()
 			var moved := 0.0
 			while moved < float(spec["knock"]):
@@ -2574,7 +2596,7 @@ func _knife_frame(delta: float) -> void:
 	if _knife_cd > 0.0 or speed < KNIFE_SPEED or speed > 30.0:
 		return
 	for z in _zombies:
-		if z["state"] in ["dying", "rise", "climb"]:
+		if z["state"] in OUT_OF_REACH:
 			continue
 		var body: Vector3 = z["pos"] + Vector3(0, clampf(tip.y, 0.6, HEAD_Y), 0)
 		if body.distance_to(tip) < KNIFE_REACH:
@@ -2849,10 +2871,7 @@ func use_crate() -> bool:
 			return true
 		"offer":
 			_give_gun(_crate_gun)
-			_crate_state = "idle"
-			_crate_label.text = "Lucky Crate\n%d" % CRATE_COST
-			if _crate_show:
-				_crate_show.visible = false
+			_crate_idle()
 			_sound("buy", null, 0.8, 1.3)
 			return true
 	return false
@@ -2865,9 +2884,10 @@ func _crate_frame(delta: float) -> void:
 	match _crate_state:
 		"shuffle":
 			var id: String = CRATE_GUNS[int(_crate_t * 12.0) % CRATE_GUNS.size()]
-			_crate_label.text = GUNS[id]["name"]
-			_crate_show.mesh = _gun_mesh_for(id)
-			_crate_show.visible = true
+			if _crate_label.text != GUNS[id]["name"]:  # twelve changes a second, not one a frame
+				_crate_label.text = GUNS[id]["name"]
+				_crate_show.mesh = _gun_mesh_for(id)
+				_crate_show.visible = true
 			if _crate_t <= 0.0:
 				_crate_state = "offer"
 				_crate_t = CRATE_OFFER
@@ -2876,11 +2896,16 @@ func _crate_frame(delta: float) -> void:
 				_show_prompt()
 		"offer":
 			if _crate_t <= 0.0:
-				_crate_state = "idle"
-				_crate_label.text = "Lucky Crate\n%d" % CRATE_COST
-				if _crate_show:
-					_crate_show.visible = false
+				_crate_idle()
 				_show_prompt()
+
+
+# The crate shut again, showing its price.
+func _crate_idle() -> void:
+	_crate_state = "idle"
+	_crate_label.text = "Lucky Crate\n%d" % CRATE_COST
+	if _crate_show:
+		_crate_show.visible = false
 
 
 # --- Power, the Anvil, the shield --------------------------------------------------------
@@ -3306,8 +3331,10 @@ func _show_hurt() -> void:
 		return
 	var hurt := 1.0 - health / _max_health()
 	_hurt.visible = hurt > 0.05
-	if _hurt.visible:
-		(_hurt.material_override as StandardMaterial3D).albedo_color = Color(0.6, 0.0, 0.0, clampf(hurt * 0.55, 0.0, 0.5))
+	var mat := _hurt.material_override as StandardMaterial3D
+	var alpha := clampf(hurt * 0.55, 0.0, 0.5)
+	if _hurt.visible and not is_equal_approx(mat.albedo_color.a, alpha):  # only as health changes
+		mat.albedo_color = Color(0.6, 0.0, 0.0, alpha)
 
 
 func _pulse(hand: String, strength: float, seconds: float) -> void:
