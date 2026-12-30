@@ -8,7 +8,8 @@ extends SlopitectModule
 # real trigger and the ray, pans and zooms with the grips, watches the
 # rivals spread, runs a trade route, builds platforms and a shield, goes
 # to war, bombards a rival world, loses a freighter to a raider, makes
-# peace, saves and opens again, leaves and unloads.
+# peace, grows people, raises a building, researches techs up to a
+# Breakthrough win, saves and opens again, leaves and unloads.
 # PICTURE=1 SHOTS=folder saves pictures.
 var _fails := 0
 var _passes := 0
@@ -250,7 +251,10 @@ func _go() -> void:
 	_check("one district at a time per world", not reply.get("ok", true))
 	_g.advance_days(21)
 	_check("the district is built and makes energy", pl["slots"][0] == "power" and _g.planet_yield(target, 0)["energy"] > energy_before, [pl["slots"], _g.planet_yield(target, 0)])
-	_check("an ocean world farms at 150%", absf(_g.planet_yield(home, cap)["food"] - (6.0 + 4.0 * 1.5)) < 0.01, _g.planet_yield(home, cap))
+	var hpl: Dictionary = _g.stars[home]["planets"][cap]
+	var calm: float = _g.stability_factor(_g.stability_of(home, cap))
+	var grown: float = (_g.planet_yield(home, cap)["food"] + float(hpl["pop"]) * _g.FOOD_PER_POP) / calm
+	_check("an ocean world farms at 150%", absf(grown - (6.0 + 4.0 * 1.5)) < 0.01, [grown, calm, hpl["pop"]])
 
 	# --- The planet card ---------------------------------------------------------------------
 	reply = _run({"cmd": "soular_select", "star": target, "planet": 0})
@@ -260,13 +264,13 @@ func _go() -> void:
 	var els: Array = card.get("panel", {}).get("elements", [])
 	var hexes := els.filter(func(e): return String(e.get("id", "")).begins_with("slot_"))
 	_check("the Build tab has a slot button per hex", hexes.size() == pl["slots"].size(), [hexes.size(), pl["slots"].size()])
-	_check("the card has its five tabs", card.get("panel", {}).get("pages", []) == ["Overview", "Build", "Shipyard", "Fleets", "Defence"], card.get("panel", {}).get("pages"))
+	_check("the card has its six tabs", card.get("panel", {}).get("pages", []) == ["Overview", "Build", "Buildings", "Shipyard", "Fleets", "Defence"], card.get("panel", {}).get("pages"))
 	_run({"cmd": "ui_press", "id_panel": "soular_card", "id_element": "slot_1"})
 	await _frames(2)
 	await _wait(0.6)
 	card = _run({"cmd": "ui_get", "id_panel": "soular_card"})
 	var picks: Array = card["panel"]["elements"].filter(func(e): return String(e.get("id", "")).begins_with("d_"))
-	_check("pressing + offers the five districts", picks.size() == 5, picks.size())
+	_check("pressing + offers the six districts", picks.size() == 6, picks.size())
 	_run({"cmd": "ui_press", "id_panel": "soular_card", "id_element": "d_mine"})
 	_check("pressing Mine starts building it", pl.get("building", {}).get("kind", "") == "mine", pl.get("building"))
 	_run({"cmd": "ui_page", "id_panel": "soular_card", "page": "Build"})
@@ -405,6 +409,8 @@ func _go() -> void:
 	fpl["shield_max"] = 0.0
 	fpl["shield"] = 0.0
 	fpl["platforms"] = _g.PLATFORM_HP
+	for other in _g.ships.filter(func(x): return x["at"] == foe_home and x["empire"] != 0):
+		_g.ships.erase(other)  # just the platform to shoot at (corvettes go for ships first)
 	for cv in corvettes:
 		reply = _run({"cmd": "soular_order", "ship": cv["id"], "act": "bombard", "star": foe_home, "planet": foe_cap})
 	_check("order corvettes to bombard their capital", reply.get("ok", false) and corvettes.all(func(c): return c["task"] == "bombard"), reply)
@@ -534,6 +540,105 @@ func _go() -> void:
 	_g.advance_days(30)
 	_check("the opened game carries on", _g.day == day_saved + 30)
 
+	# --- Step 3: people, stability, buildings, research ---------------------------------------
+	var cpl: Dictionary = _g.stars[home]["planets"][cap]
+	_check("the capital has people, housed", float(cpl["pop"]) >= 1.0 and float(cpl["pop"]) <= _g.housing_of(home, cap) + 0.001, [cpl["pop"], _g.housing_of(home, cap)])
+	_check("people work no more districts than there are", _g.worked_of(cpl) <= _g.jobs_of(cpl) and _g.worked_of(cpl) <= int(cpl["pop"]), [_g.worked_of(cpl), _g.jobs_of(cpl), cpl["pop"]])
+	var pop_keep: float = cpl["pop"]
+	cpl["pop"] = float(_g.jobs_of(cpl))
+	var calm0: float = _g.stability_of(home, cap)
+	cpl["pop"] = float(_g.jobs_of(cpl) + 3)
+	var parts: Array = _g.stability_parts(home, cap)
+	_check("people with no work make unrest, with the reason", _g.stability_of(home, cap) < calm0 and parts.any(func(x): return String(x[0]).begins_with("No work")), parts)
+	cpl["pop"] = 1.0
+	var colony_pop0 := 0.0
+	for cc in _g._colonies_of(0):
+		colony_pop0 += float(_g.stars[cc[0]]["planets"][cc[1]]["pop"])
+	_g.empires[0]["res"]["food"] = 500.0
+	_g.advance_days(_g.MONTH)
+	var colony_pop1 := 0.0
+	for cc in _g._colonies_of(0):
+		colony_pop1 += float(_g.stars[cc[0]]["planets"][cc[1]]["pop"])
+	_check("people grow where there's food and room", colony_pop1 > colony_pop0, [colony_pop0, colony_pop1])
+	cpl["pop"] = pop_keep
+	_g.empires[0]["res"]["food"] = 0.0
+	var hungry0: float = cpl["pop"]
+	_g._grow(0)
+	_check("with no food in store they go hungry", float(cpl["pop"]) < hungry0, [hungry0, cpl["pop"]])
+	cpl["pop"] = 9.0
+	for r in _g.RES:
+		_g.empires[0]["res"][r] = 2000.0
+	reply = _run({"cmd": "soular_build", "star": home, "planet": cap, "building": "academy"})
+	_check("an Academy needs its research first", not reply.get("ok", true) and String(reply.get("error", "")).contains("Research Academies"), reply)
+	reply = _run({"cmd": "soular_build", "star": home, "planet": cap, "building": "exchange"})
+	_check("raise an Exchange", reply.get("ok", false) and cpl["raising"].get("kind", "") == "exchange", reply)
+	_g.advance_days(int(_g.BUILDINGS["exchange"]["days"]) + 1)
+	_check("the Exchange is raised", cpl["buildings"].has("exchange") and cpl["raising"].is_empty(), [cpl["buildings"], cpl["raising"]])
+	cpl["pop"] = 1.0
+	_check("a building slot for every 4 people", _g.building_slots(cpl) == 1 and _g.building_slots({"pop": 9.0}) == 2, _g.building_slots(cpl))
+	cpl["pop"] = 9.0
+	_run({"cmd": "soular_select", "star": home, "planet": cap})
+	_g._build_card()
+	var bids: Array = _run({"cmd": "ui_get", "id_panel": "soular_card"})["panel"]["elements"].filter(func(e): return e.get("page", "") == "Buildings").map(func(e): return String(e.get("id", "")))
+	_check("the Buildings tab shows slots and choices", bids.has("bs_0") and bids.has("bb_academy"), bids)
+	_run({"cmd": "ui_page", "id_panel": "soular_card", "page": "Overview"})
+	await _frames(2)
+	await _shot_panel("card-people", "soular_card")
+	_run({"cmd": "ui_page", "id_panel": "soular_card", "page": "Buildings"})
+	await _frames(2)
+	await _shot_panel("card-buildings", "soular_card")
+
+	# Research
+	var learned := []
+	var on_learn := func(e2, t2): learned.append([e2, t2])
+	_g.tech_learned.connect(on_learn)
+	reply = _run({"cmd": "soular_research"})
+	_check("soular_research lists every tech", reply.get("ok", false) and reply["techs"].size() == _g.TECHS.size() and reply["techs"]["m_fusion"]["state"] in ["open", "known"], reply.get("techs", {}).size())
+	reply = _run({"cmd": "soular_research", "tech": "m_lances"})
+	_check("a tier-2 tech waits for one of tier 1", not reply.get("ok", true), reply)
+	reply = _run({"cmd": "soular_research", "tech": "m_break"})
+	_check("the Breakthrough waits for all of tier 4", not reply.get("ok", true) and String(reply.get("error", "")).contains("tier-4"), reply)
+	var power_slot: int = cpl["slots"].find("power")
+	var power0: float = _g.planet_yield(home, cap)["energy"]
+	_g.empires[0]["res"]["research"] = 0.0
+	if _g.has_tech(0, "m_fusion"):
+		_g.empires[0]["tech"].erase("m_fusion")
+		_g._bonuses.clear()
+	reply = _run({"cmd": "soular_research", "tech": "m_fusion"})
+	_check("start researching Fusion Cores", reply.get("ok", false) and _g.empires[0]["researching"]["matter"] == "m_fusion", reply)
+	_g.empires[0]["progress"]["m_fusion"] = float(_g.TECHS["m_fusion"]["cost"]) - 0.5
+	_g.advance_days(_g.MONTH)
+	_check("it is learned and says so", _g.has_tech(0, "m_fusion") and learned.has([0, "m_fusion"]) and _g.empires[0]["researching"]["matter"] == "", [learned, _g.empires[0]["researching"]])
+	_check("Fusion Cores make power districts yield more", power_slot < 0 or _g._bonus(0, "yield", "power") == 0.25, _g._bonus(0, "yield", "power"))
+	_run({"cmd": "soular_do", "act": "research"})
+	await _frames(2)
+	var rp := _run({"cmd": "ui_get", "id_panel": "soular_research"})
+	var tech_buttons: Array = rp.get("panel", {}).get("elements", []).filter(func(e): return String(e.get("id", "")).begins_with("t_"))
+	_check("the Research window has a button per tech and a tab per field", rp.get("ok", false) and tech_buttons.size() == _g.TECHS.size() and rp["panel"].get("pages", []) == ["Matter", "Life", "Craft"], [tech_buttons.size(), rp.get("panel", {}).get("pages")])
+	_run({"cmd": "soular_do", "act": "tech", "tech": "m_lanes"})
+	_check("the first press on a tech only shows it", _g.empires[0]["researching"]["matter"] == "" and _g._research_pick == "m_lanes")
+	_run({"cmd": "soular_do", "act": "tech", "tech": "m_lanes"})
+	_check("the second press starts it", _g.empires[0]["researching"]["matter"] == "m_lanes", _g.empires[0]["researching"])
+	await _wait(0.6)  # windows redraw twice a second
+	await _shot_panel("research", "soular_research")
+	_run({"cmd": "soular_do", "act": "research"})
+	# A Breakthrough wins
+	var won := []
+	var on_won := func(e2): won.append(e2)
+	_g.game_won.connect(on_won)
+	for t in ["l_agri", "l_gene", "l_spires", "l_long", "l_adapt"]:
+		_g.empires[0]["tech"][t] = _g.day
+	_g._bonuses.clear()
+	reply = _run({"cmd": "soular_research", "tech": "l_break"})
+	_check("with all of tier 4, the Breakthrough opens", reply.get("ok", false), reply)
+	_g.empires[0]["progress"]["l_break"] = float(_g.TECHS["l_break"]["cost"])
+	_g.advance_days(_g.MONTH)
+	_check("finishing a Breakthrough wins the game", _g.winner == 0 and won == [0] and _g._window_text().contains("won"), [_g.winner, won])
+	_g.tech_learned.disconnect(on_learn)
+	_g.game_won.disconnect(on_won)
+	var st3 := _run({"cmd": "soular_status"})
+	_check("status tells people and research", st3.get("winner", -1) == 0 and st3.get("empire", {}).get("techs", []).has("l_break") and st3["worlds"][0].has("pop"), st3.get("winner"))
+
 	# --- The save's short form for untouched planets; old saves still open ----------------------------
 	_run({"cmd": "soular_save"})
 	var file: String = _g._game_path()
@@ -544,7 +649,7 @@ func _go() -> void:
 		for entry in s["planets"]:
 			if entry is Array: short += 1
 			else: full += 1
-	_check("version 3 keeps untouched planets short, touched ones whole", int(saved_now["version"]) == 3 and short > full and full > 0, [short, full])
+	_check("version 4 keeps untouched planets short, touched ones whole", int(saved_now["version"]) == 4 and short > full and full > 0, [short, full])
 	var print_before := _fingerprint()
 	# The same game as version 2 wrote it: every planet a whole dictionary.
 	for s in saved_now["stars"]:
@@ -563,7 +668,7 @@ func _go() -> void:
 	_check("an old (version 2) save opens", _g._load_game(), "load failed")
 	_check("and comes back the same as the new form", _fingerprint() == print_before)
 	_run({"cmd": "soular_save"})
-	_check("saving it again writes version 3", int(JSON.parse_string(FileAccess.get_file_as_string(file))["version"]) == 3)
+	_check("saving it again writes version 4", int(JSON.parse_string(FileAccess.get_file_as_string(file))["version"]) == 4)
 	_check("which opens the same too", _g._load_game() and _fingerprint() == print_before)
 	_g._rebuild_map()
 
@@ -598,7 +703,11 @@ func _fingerprint() -> String:
 		parts.append(st["owner"])
 		for pl in st["planets"]:
 			parts.append([pl["name"], pl["climate"], pl["size"], pl["moons"], pl["owner"], pl["slots"], pl["building"], pl["yard"], pl["works"],
-				pl["platforms"], pl["shield"], pl["shield_max"], pl["integrity"], pl["hit"], pl.get("capital", false), snappedf(pl["phase"], 0.0001)])
+				pl["platforms"], pl["shield"], pl["shield_max"], pl["integrity"], pl["hit"], pl.get("capital", false), snappedf(pl["phase"], 0.0001),
+				pl["pop"], pl["buildings"], pl["raising"]])
+	for e in _g.empires:
+		parts.append([e["tech"], e["researching"], e["progress"]])
+	parts.append(_g.winner)
 	return JSON.stringify(parts)
 
 

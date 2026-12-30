@@ -18,8 +18,15 @@ extends SlopitectModule
 # can go to war and make peace (the rivals do too). Ships at war that share
 # a system trade fire each day, so freighters passing a hostile system get
 # raided. A bombarded world loses its platforms, then its shield, then its
-# integrity: districts fall to ruin and it makes less. Research, fleets with
-# designs and invasion, diplomacy and events come next.
+# integrity: districts fall to ruin and it makes less.
+# Step 3 (people and research): worlds hold people, who grow where there's
+# food and housing and work the districts (one each; housing districts
+# need nobody). Each world has a stability (its reasons on the card) that
+# makes it produce more or less, and a building slot for every 4 people
+# (Academy, Civic Hall, Gene Clinic, Smelter, Exchange). Research runs one
+# tech per field (Matter, Life, Craft) at a time through a tree of five
+# tiers in the Research window; a tier-5 Breakthrough wins the game.
+# Fleets with designs and invasion, diplomacy and events come next.
 #
 # Controls (through controls.gd's actions, only while a game runs):
 #   right trigger ("point")   pick the star, planet you point at (a window
@@ -53,7 +60,8 @@ extends SlopitectModule
 #
 # Signals: started(), stopped(), month_passed(day), system_claimed(star,
 # empire), colony_founded(star, planet, empire), ship_arrived(ship, star),
-# war_changed(a, b, at_war), ship_lost(ship, star, by), traded(ship, energy).
+# war_changed(a, b, at_war), ship_lost(ship, star, by), traded(ship, energy),
+# tech_learned(empire, tech), game_won(empire).
 
 signal started()
 signal stopped()
@@ -64,6 +72,8 @@ signal ship_arrived(ship: int, star: int)
 signal war_changed(a: int, b: int, at_war: bool)
 signal ship_lost(ship: int, star: int, by: int)
 signal traded(ship: int, energy: float)
+signal tech_learned(empire: int, tech: String)
+signal game_won(empire: int)
 
 const TITLE := "SOUL-ar System"
 const PANEL := "soular"
@@ -71,7 +81,9 @@ const TOP := "soular_top"
 const OUT := "soular_out"
 const SEL := "soular_sel"
 const CARD := "soular_card"
-const PANELS := [PANEL, TOP, OUT, SEL, CARD]
+const RESEARCH := "soular_research"
+const PANELS := [PANEL, TOP, OUT, SEL, CARD, RESEARCH]
+const RESEARCH_SIZE := Vector2(1.0, 0.72)
 const PANEL_SIZE := Vector2(0.82, 0.66)
 const CARD_SIZE := Vector2(0.92, 0.66)
 const SIDE_SIZE := Vector2(0.56, 0.7)
@@ -79,7 +91,7 @@ const TOP_SIZE := Vector2(1.1, 0.16)
 const WORLD := "soular"
 const SETTINGS_PATH := "user://soular.json"
 const SAVE_FILE := "soular.json"
-const SAVE_VERSION := 3           # 1 (step 1) and 2 (full planets) still open
+const SAVE_VERSION := 4           # 1 (step 1), 2 (full planets) and 3 (no people yet) still open
 const DEFAULTS := {"size": "small", "shape": "spiral", "climate": "temperate", "color": 0, "sounds": true}
 
 # --- The galaxy ---
@@ -141,8 +153,9 @@ const DISTRICTS := {
 	"farm": {"name": "Farm", "makes": {"food": 4}},
 	"lab": {"name": "Lab", "makes": {"research": 3}},
 	"foundry": {"name": "Foundry", "makes": {"alloy": 3, "ore": -2}},
+	"housing": {"name": "Housing", "makes": {}},
 }
-const DISTRICT_ORDER := ["power", "mine", "farm", "lab", "foundry"]
+const DISTRICT_ORDER := ["power", "mine", "farm", "lab", "foundry", "housing"]
 const DISTRICT_COST := {"ore": 40}
 const DISTRICT_DAYS := 20
 const MOON_SLOTS := 2
@@ -177,6 +190,66 @@ const RUIN_MARKS := [75.0, 50.0, 25.0]   # a district falls each time integrity 
 const SHIP_REPAIR := 2.0         # hp a day in your own system with no enemies there
 const ALERT_DAYS := 5            # a "!" stays on a system this long after a fight
 const PEACE_AFTER := 180         # days before a rival takes peace
+
+# --- People (step 3) ---
+const CAPITAL_POP := 8.0
+const COLONY_POP := 1.0
+const HOUSING_PER_SIZE := 2.0
+const CAPITAL_HOUSING := 4.0
+const HOUSING_DISTRICT := 3.0
+const FOOD_PER_POP := 0.5        # a month
+const RESEARCH_PER_POP := 0.2    # people think, whatever their work
+const GROWTH_BASE := 0.3         # people a month, times habitability...
+const GROWTH_SHARE := 0.04       # ...plus this share of who's there
+const STARVE := 0.5              # people lost a month with no food in store
+const STABILITY_BASE := 55.0
+const IDLE_UNREST := 2.0         # stability lost per person with no district to work
+const POP_PER_BUILDING := 4.0
+const MAX_BUILDINGS := 5
+const BUILDINGS := {
+	"academy": {"name": "Academy", "makes": {"research": 4}, "cost": {"ore": 60, "alloy": 20}, "days": 30, "tech": "c_academy", "text": "+4 research"},
+	"civic": {"name": "Civic Hall", "makes": {"sway": 1}, "stability": 15.0, "cost": {"ore": 50}, "days": 25, "tech": "l_civic", "text": "+15 stability, +1 sway"},
+	"clinic": {"name": "Gene Clinic", "makes": {}, "growth": 0.5, "cost": {"ore": 50, "food": 30}, "days": 25, "tech": "l_gene", "text": "people grow 50% faster"},
+	"smelter": {"name": "Smelter", "makes": {"alloy": 3, "energy": -1}, "cost": {"ore": 70}, "days": 30, "tech": "c_found", "text": "+3 alloy, -1 energy"},
+	"exchange": {"name": "Exchange", "makes": {"energy": 3, "sway": 0.5}, "cost": {"ore": 50, "alloy": 10}, "days": 25, "tech": "", "text": "+3 energy, +0.5 sway"},
+}
+const BUILDING_ORDER := ["exchange", "civic", "academy", "smelter", "clinic"]
+
+# --- Research (step 3): three fields, five tiers; a tier-5 Breakthrough wins ---
+const FIELDS := ["matter", "life", "craft"]
+const FIELD_LABELS := {"matter": "Matter", "life": "Life", "craft": "Craft"}
+# fx keys: yield {district: +share}, housing, growth, stability, hab (non-kin
+# worlds), speed, attack, shield, trade, yard (build time -share), upkeep
+# (-share), platforms (+most), outpost (energy each)
+const TECHS := {
+	"m_fusion": {"name": "Fusion Cores", "field": "matter", "tier": 1, "cost": 50, "fx": {"yield": {"power": 0.25}}, "text": "Power districts make 25% more."},
+	"m_lanes": {"name": "Lane Charting", "field": "matter", "tier": 1, "cost": 50, "fx": {"speed": 0.2}, "text": "Ships fly 20% faster."},
+	"m_lances": {"name": "Lance Batteries", "field": "matter", "tier": 2, "cost": 100, "fx": {"attack": 0.25}, "text": "Corvettes and platforms hit 25% harder."},
+	"m_deflect": {"name": "Deflector Grids", "field": "matter", "tier": 2, "cost": 100, "fx": {"shield": 0.5}, "text": "Planetary shields hold 50% more and mend faster."},
+	"m_grid": {"name": "Stellar Grid", "field": "matter", "tier": 3, "cost": 180, "fx": {"yield": {"power": 0.25}, "outpost": 1}, "text": "Power +25% more; each outpost +1 energy."},
+	"m_jump": {"name": "Jump Drives", "field": "matter", "tier": 3, "cost": 180, "fx": {"speed": 0.25}, "text": "Ships fly 25% faster again."},
+	"m_tap": {"name": "Singularity Taps", "field": "matter", "tier": 4, "cost": 300, "fx": {"yield": {"power": 0.5}}, "text": "Power districts make 50% more."},
+	"m_aegis": {"name": "Aegis Shells", "field": "matter", "tier": 4, "cost": 300, "fx": {"shield": 0.5, "attack": 0.25}, "text": "Shields +50%, guns +25%."},
+	"m_break": {"name": "Matter Breakthrough", "field": "matter", "tier": 5, "cost": 1200, "fx": {}, "wins": true, "text": "Tame the stars' own fire. Finishing it wins the game."},
+	"l_agri": {"name": "Hydroponic Tiers", "field": "life", "tier": 1, "cost": 50, "fx": {"yield": {"farm": 0.25}}, "text": "Farm districts make 25% more."},
+	"l_civic": {"name": "Civic Halls", "field": "life", "tier": 1, "cost": 50, "fx": {"stability": 5}, "text": "+5 stability; worlds can raise a Civic Hall."},
+	"l_gene": {"name": "Gene Tailoring", "field": "life", "tier": 2, "cost": 100, "fx": {"growth": 0.5}, "text": "People grow 50% faster; worlds can raise a Gene Clinic."},
+	"l_shape": {"name": "Climate Shaping", "field": "life", "tier": 2, "cost": 100, "fx": {"hab": 0.2}, "text": "Worlds unlike your home are 20% more habitable."},
+	"l_spires": {"name": "Arcology Spires", "field": "life", "tier": 3, "cost": 180, "fx": {"housing": 3}, "text": "Every world houses 3 more people."},
+	"l_purpose": {"name": "Shared Purpose", "field": "life", "tier": 3, "cost": 180, "fx": {"stability": 10}, "text": "+10 stability on every world."},
+	"l_long": {"name": "Long Life", "field": "life", "tier": 4, "cost": 300, "fx": {"growth": 0.5, "stability": 5}, "text": "People grow 50% faster; +5 stability."},
+	"l_adapt": {"name": "Adaptive Biology", "field": "life", "tier": 4, "cost": 300, "fx": {"hab": 0.2, "housing": 2}, "text": "Strange worlds +20% habitable; +2 housing."},
+	"l_break": {"name": "Life Breakthrough", "field": "life", "tier": 5, "cost": 1200, "fx": {}, "wins": true, "text": "Life that thrives anywhere. Finishing it wins the game."},
+	"c_bores": {"name": "Deep Bores", "field": "craft", "tier": 1, "cost": 50, "fx": {"yield": {"mine": 0.25}}, "text": "Mine districts make 25% more."},
+	"c_found": {"name": "Orbital Foundries", "field": "craft", "tier": 1, "cost": 50, "fx": {"yield": {"foundry": 0.25}}, "text": "Foundries +25%; worlds can raise a Smelter."},
+	"c_academy": {"name": "Research Academies", "field": "craft", "tier": 2, "cost": 100, "fx": {"yield": {"lab": 0.25}}, "text": "Labs +25%; worlds can raise an Academy."},
+	"c_compacts": {"name": "Trade Compacts", "field": "craft", "tier": 2, "cost": 100, "fx": {"trade": 0.25}, "text": "Trade routes earn 25% more."},
+	"c_yards": {"name": "Automated Yards", "field": "craft", "tier": 3, "cost": 180, "fx": {"yard": 0.25}, "text": "Ships are built 25% faster."},
+	"c_bastion": {"name": "Bastion Works", "field": "craft", "tier": 3, "cost": 180, "fx": {"platforms": 2}, "text": "Worlds hold 2 more defence platforms."},
+	"c_forge": {"name": "Nanoforges", "field": "craft", "tier": 4, "cost": 300, "fx": {"yield": {"foundry": 0.5, "mine": 0.25}}, "text": "Foundries +50%, mines +25%."},
+	"c_logistics": {"name": "Fleet Logistics", "field": "craft", "tier": 4, "cost": 300, "fx": {"upkeep": 0.5}, "text": "Ships cost half as much energy to keep."},
+	"c_break": {"name": "Craft Breakthrough", "field": "craft", "tier": 5, "cost": 1200, "fx": {}, "wins": true, "text": "Build anything, anywhere. Finishing it wins the game."},
+}
 const SURVEY_DAYS := 8
 const OUTPOST_COST := {"alloy": 40}
 const OUTPOST_DAYS := 20
@@ -231,6 +304,7 @@ var view_star := -1
 var _next_ship := 1
 var _day_t := 0.0
 var _have_game := false
+var winner := -1               # the empire that made a Breakthrough (-1: none yet)
 
 var _lib: SlopitectModule
 var _controls: SlopitectModule
@@ -286,8 +360,9 @@ func setup() -> String:
 	register("soular_select", _select_command, "pick something: star (number), optional planet (number in that system), or ship (id); nothing clears the pick")
 	register("soular_view", _view_command, "the map: view galaxy, or view system with star (number)")
 	register("soular_order", _order_command, "order one of your ships: ship (id), act = move (star), survey (star), outpost (star), settle (star, planet), trade (star: a freighter shuttles between where it is and there), orbit (star, planet), bombard (star, planet: a corvette, at war), stop")
-	register("soular_build", _build_command, "build at one of your worlds: star, planet, then ship (surveyor, constructor, colony, freighter, corvette), slot (number) with district (power, mine, farm, lab, foundry), or defence (platform, shield)")
+	register("soular_build", _build_command, "build at one of your worlds: star, planet, then ship (surveyor, constructor, colony, freighter, corvette), slot (number) with district (power, mine, farm, lab, foundry), defence (platform, shield), or building (exchange, civic, academy, smelter, clinic)")
 	register("soular_war", _war_command, "war and peace with a rival: empire (number, 1 up; soular_status lists them), act = declare or peace")
+	register("soular_research", _research_command, "research: tech (an id from the list) starts it in its field; nothing lists every tech with its state, cost and progress")
 	register("soular_star", _star_command, "what you know of a star: star (number): name, kind, owner, lanes, planets (if surveyed)")
 	set_process(false)
 	return ""
@@ -473,6 +548,10 @@ func _do(request: Dictionary) -> Dictionary:
 			return {"ok": true}
 		"noop":
 			return {"ok": true}
+		"research":
+			return _show_research()
+		"tech":
+			return _press_tech(String(request.get("tech", "")))
 		"close_card":
 			_hide(CARD)
 			return {"ok": true}
@@ -598,8 +677,11 @@ func _window_text() -> String:
 		return "Chart a galaxy, claim its stars and settle new worlds.\nPick a galaxy and your people, then New game."
 	var you: Dictionary = empires[0]
 	var mine := _owned_stars(0).size()
-	return "%s, %s.\n%d systems, %d worlds, %d ships. %s." % [you["name"], _date(), mine, _colonies_of(0).size(), _ships_of(0).size(),
-		"Playing" if running else "Paused" if speed == 0 else "Ready"]
+	var won := ""
+	if winner >= 0:
+		won = "\n%s won with a Breakthrough. Play on, or start a new game." % ("You" if winner == 0 else empires[winner]["name"])
+	return "%s, %s.\n%d systems, %d worlds, %d ships. %s.%s" % [you["name"], _date(), mine, _colonies_of(0).size(), _ships_of(0).size(),
+		"Playing" if running else "Paused" if speed == 0 else "Ready", won]
 
 
 func _toggle_side_panels() -> Dictionary:
@@ -636,6 +718,8 @@ func _build_top() -> void:
 		var s: int = SPEEDS[i]
 		els.append({"type": "button", "id": "speed_%d" % s, "label": "Pause" if s == 0 else "%dx" % s, "at": [-w / 2.0 + 0.3 + i * 0.1, 0.035], "size": [0.09, 0.045],
 			"color": "accent" if speed == s else "button", "action": {"cmd": "soular_speed", "speed": s}})
+	els.append({"type": "button", "id": "research", "label": "Research", "at": [w / 2.0 - 0.19, 0.035], "size": [0.14, 0.045], "color": "button",
+		"action": {"cmd": "soular_do", "act": "research"}})
 	els.append({"type": "button", "id": "menu", "label": "Game", "at": [w / 2.0 - 0.06, 0.035], "size": [0.1, 0.045], "color": "button",
 		"action": {"cmd": "soular_do", "act": "show"}})
 	els.append({"type": "text", "id": "res", "text": _res_line(0), "at": [0.0, -0.035], "width": w})
@@ -916,6 +1000,7 @@ func _show_card() -> void:
 		return
 	_pick_slot = -1
 	_build_card()
+	_hide(RESEARCH)  # the card and the Research window share the spot in front of you
 	_run({"cmd": "ui_show", "id_panel": CARD, "visible": true})
 
 
@@ -945,6 +1030,12 @@ func _build_card() -> String:
 			if not is_zero_approx(float(yields.get(r, 0.0))):
 				ys.append("%s %s%s" % [RES_LABELS[r], "+" if yields[r] > 0 else "", _num(yields[r])])
 		lines.append("Each month: " + (", ".join(ys) if not ys.is_empty() else "nothing yet"))
+		lines.append("People: %s of %s housed; %d of %d districts worked" % [_num(snappedf(float(pl["pop"]), 0.1)), _num(housing_of(s, p)), worked_of(pl), jobs_of(pl)])
+		var why := []
+		for part in stability_parts(s, p):
+			if part[0] != "Base":
+				why.append("%s %s%d" % [part[0], "+" if part[1] >= 0 else "", int(part[1])])
+		lines.append("Stability %d%s" % [int(stability_of(s, p)), (" (" + ", ".join(why) + ")") if not why.is_empty() else ""])
 		lines.append("Slots: %d used of %d" % [_used_slots(pl), pl["slots"].size()])
 	els.append({"type": "text", "id": "overview", "page": "Overview", "text": "\n".join(lines), "at": [0.0, top - 0.12], "width": w})
 	# Build: the hex slots, the planet's then each moon's
@@ -990,13 +1081,47 @@ func _build_card() -> String:
 		els.append({"type": "text", "id": "pick_head", "page": "Build", "text": "Build in this slot (40 ore, 20 days):", "color": "muted", "at": [0.0, by + 0.06], "width": w})
 		for i in DISTRICT_ORDER.size():
 			var k: String = DISTRICT_ORDER[i]
-			els.append({"type": "button", "id": "d_" + k, "page": "Build", "label": DISTRICTS[k]["name"], "at": [(i - 2) * w / 5.0, by], "size": [w / 5.0 - 0.015, 0.05],
+			els.append({"type": "button", "id": "d_" + k, "page": "Build", "label": DISTRICTS[k]["name"], "at": [(i - 2.5) * w / 6.0, by], "size": [w / 6.0 - 0.015, 0.05],
 				"color": "accent", "action": {"cmd": "soular_build", "star": s, "planet": p, "slot": _pick_slot, "district": k}})
 	elif mine:
 		els.append({"type": "text", "id": "build_help", "page": "Build", "color": "muted", "at": [0.0, by], "width": w,
 			"text": "Press a + slot to build a district there." if pl.get("building", {}).is_empty() else "Building... one district at a time."})
 	else:
 		els.append({"type": "text", "id": "build_help", "page": "Build", "color": "muted", "at": [0.0, by], "width": w, "text": "Only your own worlds can build."})
+	# Buildings: a slot for every 4 people
+	var slots_b := building_slots(pl)
+	var have_b: Array = pl.get("buildings", [])
+	var raising: Dictionary = pl.get("raising", {})
+	els.append({"type": "text", "id": "b_head", "page": "Buildings", "at": [0.0, top - 0.0], "width": w,
+		"text": "Building slots: %d (one for every %d people, up to %d)" % [slots_b, int(POP_PER_BUILDING), MAX_BUILDINGS] if pl["owner"] >= 0 else "Nobody lives here."})
+	for i in MAX_BUILDINGS:
+		var label := "-"
+		var color := "#2a2e38"
+		if i < have_b.size():
+			label = BUILDINGS[have_b[i]]["name"]
+			color = "ok"
+		elif i == have_b.size() and not raising.is_empty():
+			label = "%s %dd" % [BUILDINGS[raising["kind"]]["name"], int(ceil(raising["left"]))]
+			color = "accent"
+		elif i < slots_b:
+			label = "free"
+			color = "button"
+		els.append({"type": "button", "id": "bs_%d" % i, "page": "Buildings", "label": label, "at": [(i - 2) * w / 5.0, top - 0.08], "size": [w / 5.0 - 0.015, 0.07],
+			"color": color, "action": {"cmd": "soular_do", "act": "noop"}})
+	if mine:
+		var by2 := top - 0.2
+		var open := buildings_open(0)
+		for i in BUILDING_ORDER.size():
+			var k: String = BUILDING_ORDER[i]
+			var why := ""
+			if not k in open:
+				why = "needs " + TECHS[BUILDINGS[k]["tech"]]["name"]
+			elif k in have_b:
+				why = "built"
+			var text := "%s (%s): %s" % [BUILDINGS[k]["name"], _cost_text(BUILDINGS[k]["cost"]), BUILDINGS[k]["text"]] if why.is_empty() else "%s: %s" % [BUILDINGS[k]["name"], why]
+			els.append({"type": "button", "id": "bb_" + k, "page": "Buildings", "label": _fit(text), "at": [0.0, by2 - i * 0.062], "size": [w * 0.9, 0.052],
+				"color": "accent" if why.is_empty() and raising.is_empty() and have_b.size() < slots_b else "button",
+				"action": {"cmd": "soular_build", "star": s, "planet": p, "building": k}})
 	# Shipyard
 	var yy := top - 0.02
 	if mine:
@@ -1040,7 +1165,7 @@ func _build_card() -> String:
 				"label": _fit("%s (%s, %d days)" % [DEFENCES[k]["short"], _cost_text(DEFENCES[k]["cost"]), DEFENCES[k]["days"]] if why.is_empty() else "%s: %s" % [DEFENCES[k]["name"], why]),
 				"color": "accent" if why.is_empty() else "button", "action": {"cmd": "soular_build", "star": s, "planet": p, "defence": k}})
 			dy2 -= 0.07
-	var problem := _put_panel(CARD, pl["name"], CARD_SIZE, els, {"pages": ["Overview", "Build", "Shipyard", "Fleets", "Defence"], "title": pl["name"]})
+	var problem := _put_panel(CARD, pl["name"], CARD_SIZE, els, {"pages": ["Overview", "Build", "Buildings", "Shipyard", "Fleets", "Defence"], "title": pl["name"]})
 	if not problem.is_empty():
 		push_warning("SOUL-ar: " + problem)
 	return problem
@@ -1050,8 +1175,8 @@ func _build_card() -> String:
 func _defence_block(pl: Dictionary, kind: String) -> String:
 	if not pl.get("works", {}).is_empty():
 		return "works busy"
-	if kind == "platform" and float(pl.get("platforms", 0.0)) > PLATFORM_HP * (MAX_PLATFORMS - 1):
-		return "%d is the most" % MAX_PLATFORMS
+	if kind == "platform" and float(pl.get("platforms", 0.0)) > PLATFORM_HP * (max_platforms(pl["owner"]) - 1):
+		return "%d is the most" % max_platforms(pl["owner"])
 	if kind == "shield" and float(pl.get("shield_max", 0.0)) > 0.0:
 		return "raised"
 	return ""
@@ -1262,7 +1387,9 @@ func _status(_request: Dictionary) -> Dictionary:
 	for c in _colonies_of(0):
 		var pl: Dictionary = stars[c[0]]["planets"][c[1]]
 		worlds.append({"star": c[0], "planet": c[1], "name": pl["name"], "climate": pl["climate"], "slots": pl["slots"], "building": pl.get("building", {}), "yard": pl.get("yard", {}),
-			"platforms": platforms_of(pl), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0), "integrity": pl.get("integrity", 100.0), "works": pl.get("works", {})})
+			"platforms": platforms_of(pl), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0), "integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}),
+			"pop": snappedf(float(pl["pop"]), 0.01), "housing": housing_of(c[0], c[1]), "worked": worked_of(pl), "jobs": jobs_of(pl), "stability": stability_of(c[0], c[1]),
+			"buildings": pl["buildings"], "raising": pl["raising"]})
 	var my_ships := []
 	for ship in _ships_of(0):
 		my_ships.append({"id": ship["id"], "kind": ship["kind"], "name": ship["name"], "at": ship["at"], "at_name": stars[ship["at"]]["name"], "path": ship["path"], "doing": _ship_doing(ship),
@@ -1274,7 +1401,8 @@ func _status(_request: Dictionary) -> Dictionary:
 	return {"ok": true, "game": true, "running": running, "in_world": _bridge != null, "day": day, "date": _date(), "speed": speed, "seed": game_seed,
 		"size": size_name, "shape": shape, "stars": stars.size(), "empire": {"name": you["name"], "climate": you["climate"], "home": you["home"],
 		"resources": you["res"].duplicate(), "income": income_of(0), "systems": _owned_stars(0).duplicate(), "surveyed": _surveyed_count(0),
-		"trade_last_month": you.get("trade_last", 0.0), "trade_this_month": you.get("trade", 0.0)},
+		"trade_last_month": you.get("trade_last", 0.0), "trade_this_month": you.get("trade", 0.0),
+		"techs": you["tech"].keys(), "researching": you["researching"].duplicate()}, "winner": winner,
 		"worlds": worlds, "ships": my_ships, "rivals": rivals, "selected": selected.duplicate(), "view": view, "view_star": view_star,
 		"news": log_lines.slice(maxi(0, log_lines.size() - 8)), "file": _save_path}
 
@@ -1352,6 +1480,9 @@ func new_game(new_seed: int, size_key: String, shape_key: String, climate: Strin
 	view_star = -1
 	_next_ship = 1
 	_alerts.clear()
+	winner = -1
+	_bonuses.clear()
+	_research_pick = ""
 	_shots.clear()
 	stars = make_galaxy(new_seed, size_key, shape_key)
 	_owners_changed()
@@ -1374,7 +1505,7 @@ func new_game(new_seed: int, size_key: String, shape_key: String, climate: Strin
 		var known := PackedByteArray()
 		known.resize(stars.size())
 		empires.append({"name": name_now, "color": COLORS[c], "climate": kin, "home": homes[e], "res": START_RES.duplicate(), "ai": e > 0, "known": known,
-			"war": {}, "trade": 0.0, "trade_last": 0.0})
+			"war": {}, "trade": 0.0, "trade_last": 0.0, "tech": {}, "researching": {}, "progress": {}})
 		_make_home(e, homes[e], rng)
 	for e in empires.size():
 		_add_ship(e, "surveyor", empires[e]["home"])
@@ -1479,7 +1610,8 @@ func _make_planets(rng: RandomNumberGenerator, star: Dictionary) -> Array:
 func _untouched(pl: Dictionary) -> bool:
 	return pl["owner"] == -1 and pl["hit"] == -1 and pl["building"].is_empty() and pl["yard"].is_empty() and pl["works"].is_empty() \
 		and pl["platforms"] == 0.0 and pl["shield"] == 0.0 and pl["shield_max"] == 0.0 and pl["integrity"] == 100.0 \
-		and not pl.get("capital", false) and pl["slots"].count("") == pl["slots"].size()
+		and not pl.get("capital", false) and pl["slots"].count("") == pl["slots"].size() \
+		and pl["pop"] == 0.0 and pl["buildings"].is_empty() and pl["raising"].is_empty()
 
 
 func _planet(planet_name: String, climate: String, size: int, moons: int, phase: float) -> Dictionary:
@@ -1487,7 +1619,7 @@ func _planet(planet_name: String, climate: String, size: int, moons: int, phase:
 	slots.resize(size * 2 + moons * MOON_SLOTS)
 	slots.fill("")
 	return {"name": planet_name, "climate": climate, "size": size, "moons": moons, "phase": phase, "owner": -1, "slots": slots, "building": {}, "yard": {},
-		"platforms": 0.0, "shield": 0.0, "shield_max": 0.0, "integrity": 100.0, "works": {}, "hit": -1}
+		"platforms": 0.0, "shield": 0.0, "shield_max": 0.0, "integrity": 100.0, "works": {}, "hit": -1, "pop": 0.0, "buildings": [], "raising": {}}
 
 
 # Each star to its nearest few (no two lanes crossing), then the pieces joined.
@@ -1598,6 +1730,7 @@ func _make_home(e: int, s: int, rng: RandomNumberGenerator) -> void:
 	pl["owner"] = e
 	pl["capital"] = true
 	pl["platforms"] = PLATFORM_HP  # one platform guards each capital
+	pl["pop"] = CAPITAL_POP
 	for i in 4:
 		pl["slots"][i] = ["power", "mine", "farm", "foundry"][i]
 	star["owner"] = e
@@ -1639,9 +1772,10 @@ func habitability(e: int, planet: Dictionary) -> float:
 	var kin: String = empires[e]["climate"]
 	if c == kin:
 		return 1.0
+	var shaped := _bonus(e, "hab")
 	if KIN.get(kin, []).has(c):
-		return 0.6
-	return 0.2
+		return minf(1.0, 0.6 + shaped)
+	return minf(1.0, 0.2 + shaped)
 
 
 # Who holds what, worked out in one pass over the galaxy and kept until an
@@ -1788,13 +1922,28 @@ func planet_yield(s: int, p: int) -> Dictionary:
 	for r in base:
 		out[r] += float(base[r])
 	var mods: Dictionary = CLIMATE_YIELDS.get(pl["climate"], {})
+	var e: int = pl["owner"]
+	var workers := worked_of(pl)
 	for slot in pl["slots"]:
-		if slot == "":
+		if slot == "" or slot == "housing":
 			continue
+		if workers <= 0:
+			break  # nobody to work the rest
+		workers -= 1
 		var makes: Dictionary = DISTRICTS[slot]["makes"]
 		for r in makes:
 			var v := float(makes[r])
-			out[r] += v * float(mods.get(slot, 1.0)) if v > 0.0 else v
+			out[r] += v * float(mods.get(slot, 1.0)) * (1.0 + _bonus(e, "yield", slot)) if v > 0.0 else v
+	for b in pl.get("buildings", []):
+		var made: Dictionary = BUILDINGS[b]["makes"]
+		for r in made:
+			out[r] += float(made[r])
+	out["research"] += float(pl.get("pop", 0.0)) * RESEARCH_PER_POP
+	var calm := stability_factor(stability_of(s, p))
+	for r in out:
+		if out[r] > 0.0:
+			out[r] *= calm
+	out["food"] -= float(pl.get("pop", 0.0)) * FOOD_PER_POP
 	var hurt := float(pl.get("integrity", 100.0))
 	if hurt < 100.0:
 		var f := 0.25 + 0.75 * hurt / 100.0  # a battered world makes less
@@ -1815,10 +1964,375 @@ func income_of(e: int) -> Dictionary:
 	for s in _owned_stars(e):
 		for r in OUTPOST_YIELD:
 			out[r] += float(OUTPOST_YIELD[r])
+		out["energy"] += _bonus(e, "outpost")
 	var n := _ships_of(e).size()
 	for r in SHIP_UPKEEP:
-		out[r] -= float(SHIP_UPKEEP[r]) * n
+		out[r] -= float(SHIP_UPKEEP[r]) * n * (1.0 - _bonus(e, "upkeep"))
 	return out
+
+
+# --- People: population, jobs, housing, stability, buildings ------------------------------
+
+# Room for people on a world: its size, the capital's extra, housing
+# districts and research.
+func housing_of(s: int, p: int) -> float:
+	var pl: Dictionary = stars[s]["planets"][p]
+	if pl["owner"] < 0:
+		return 0.0
+	var h := float(pl["size"]) * HOUSING_PER_SIZE + (CAPITAL_HOUSING if pl.get("capital", false) else 0.0)
+	h += float(pl["slots"].count("housing")) * HOUSING_DISTRICT
+	h += _bonus(pl["owner"], "housing")
+	return h
+
+
+# The districts people work (housing needs nobody), in slot order: the
+# first ones built are worked first.
+func jobs_of(pl: Dictionary) -> int:
+	var n := 0
+	for slot in pl["slots"]:
+		if slot != "" and slot != "housing":
+			n += 1
+	return n
+
+
+func worked_of(pl: Dictionary) -> int:
+	return mini(jobs_of(pl), int(floor(float(pl.get("pop", 0.0)) + 0.001)))
+
+
+# How settled a world is, 0 to 100: shown with its reasons on the card.
+func stability_parts(s: int, p: int) -> Array:
+	var pl: Dictionary = stars[s]["planets"][p]
+	var e: int = pl["owner"]
+	var parts := [["Base", STABILITY_BASE]]
+	if e < 0:
+		return parts
+	if pl.get("capital", false):
+		parts.append(["Capital", 10.0])
+	var idle := maxi(0, int(floor(float(pl.get("pop", 0.0)) + 0.001)) - jobs_of(pl))
+	if idle > 0:
+		parts.append(["No work for %d" % idle, -IDLE_UNREST * idle])
+	var hab := habitability(e, pl)
+	if hab < 0.6:
+		parts.append(["Hard world", -10.0])
+	if not empires[e]["war"].is_empty():
+		parts.append(["At war", -10.0])
+	var hurt := float(pl.get("integrity", 100.0))
+	if hurt < 100.0:
+		parts.append(["Battered", -(100.0 - hurt) * 0.3])
+	for b in pl.get("buildings", []):
+		if BUILDINGS[b].has("stability"):
+			parts.append([BUILDINGS[b]["name"], float(BUILDINGS[b]["stability"])])
+	var t := _bonus(e, "stability")
+	if t > 0.0:
+		parts.append(["Research", t])
+	return parts
+
+
+func stability_of(s: int, p: int) -> float:
+	var total := 0.0
+	for part in stability_parts(s, p):
+		total += float(part[1])
+	return clampf(total, 0.0, 100.0)
+
+
+# What stability does to a world's output: unrest makes less, content more.
+func stability_factor(st: float) -> float:
+	if st < 40.0:
+		return 0.6 + st / 100.0
+	if st >= 70.0:
+		return 1.1
+	return 1.0
+
+
+func building_slots(pl: Dictionary) -> int:
+	return clampi(int(floor(float(pl.get("pop", 0.0)) / POP_PER_BUILDING)), 1 if pl.get("capital", false) else 0, MAX_BUILDINGS)
+
+
+# The buildings an empire may raise (research unlocks most).
+func buildings_open(e: int) -> Array:
+	var out := []
+	for k in BUILDING_ORDER:
+		var need: String = BUILDINGS[k].get("tech", "")
+		if need == "" or has_tech(e, need):
+			out.append(k)
+	return out
+
+
+func build_building(e: int, s: int, p: int, kind: String) -> String:
+	var pl: Dictionary = stars[s]["planets"][p]
+	if pl["owner"] != e:
+		return "that world isn't yours"
+	if not BUILDINGS.has(kind):
+		return "\"building\" must be one of %s" % ", ".join(BUILDING_ORDER)
+	if not kind in buildings_open(e):
+		return "research %s first" % TECHS[BUILDINGS[kind]["tech"]]["name"]
+	if kind in pl["buildings"]:
+		return "this world has one already"
+	if float(pl.get("integrity", 100.0)) <= 0.0:
+		return "this world is in ruins and can't build"
+	if not pl.get("raising", {}).is_empty():
+		return "this world is already raising a building"
+	if pl["buildings"].size() >= building_slots(pl):
+		return "no free building slot: %d people per slot" % int(POP_PER_BUILDING)
+	if not _afford(e, BUILDINGS[kind]["cost"]):
+		return "not enough: a %s costs %s" % [BUILDINGS[kind]["name"], _cost_text(BUILDINGS[kind]["cost"])]
+	_pay(e, BUILDINGS[kind]["cost"])
+	pl["raising"] = {"kind": kind, "left": float(BUILDINGS[kind]["days"])}
+	return ""
+
+
+# Once a month: people are born where there's food and room, and go
+# hungry where there's none.
+func _grow(e: int) -> void:
+	var hungry := float(empires[e]["res"]["food"]) <= 0.0
+	for c in _colonies_of(e):
+		var pl: Dictionary = stars[c[0]]["planets"][c[1]]
+		var pop := float(pl.get("pop", 0.0))
+		if hungry:
+			pl["pop"] = maxf(1.0, pop - STARVE)
+			continue
+		var room := housing_of(c[0], c[1])
+		if pop >= room:
+			pl["pop"] = room if pop > room else pop  # housing lost: people leave
+			continue
+		var g := (GROWTH_BASE + GROWTH_SHARE * pop) * maxf(habitability(e, pl), 0.3) * (1.0 + _bonus(e, "growth"))
+		for b in pl["buildings"]:
+			g *= 1.0 + float(BUILDINGS[b].get("growth", 0.0))
+		pl["pop"] = minf(room, pop + g)
+		if e == 0 and int(floor(pop)) != int(floor(pl["pop"])) and int(floor(pl["pop"])) % 4 == 0:
+			_news("%s has grown to %d people." % [pl["name"], int(floor(pl["pop"]))])
+
+
+# --- Research -------------------------------------------------------------------------------
+
+func has_tech(e: int, t: String) -> bool:
+	return empires[e]["tech"].has(t)
+
+
+# A tech can be started when its field's tier below has one done (tier 5,
+# the Breakthrough: both of tier 4).
+func tech_open(e: int, t: String) -> String:
+	if not TECHS.has(t):
+		return "no such tech"
+	if has_tech(e, t):
+		return "already known"
+	var info: Dictionary = TECHS[t]
+	var below := []
+	for k in TECHS:
+		if TECHS[k]["field"] == info["field"] and int(TECHS[k]["tier"]) == int(info["tier"]) - 1:
+			below.append(k)
+	if below.is_empty():
+		return ""
+	var done := below.filter(func(k): return has_tech(e, k)).size()
+	if int(info["tier"]) == 5 and done < below.size():
+		return "needs every tier-4 %s tech" % FIELD_LABELS[info["field"]]
+	if done == 0:
+		return "needs a tier-%d %s tech first" % [int(info["tier"]) - 1, FIELD_LABELS[info["field"]]]
+	return ""
+
+
+func start_research(e: int, t: String) -> String:
+	var why := tech_open(e, t)
+	if not why.is_empty():
+		return why
+	var field: String = TECHS[t]["field"]
+	empires[e]["researching"][field] = t
+	if not empires[e]["progress"].has(t):
+		empires[e]["progress"][t] = 0.0
+	# Research banked while no field was busy goes into it.
+	var bank := float(empires[e]["res"]["research"])
+	if bank > 0.0:
+		empires[e]["progress"][t] = float(empires[e]["progress"][t]) + bank
+		empires[e]["res"]["research"] = 0.0
+		_check_done(e, field)
+	return ""
+
+
+# A month's research split between the busy fields (none busy: banked).
+func _research(e: int, points: float) -> void:
+	if points <= 0.0:
+		return
+	var busy := []
+	for f in FIELDS:
+		if empires[e]["researching"].get(f, "") != "":
+			busy.append(f)
+	if busy.is_empty():
+		empires[e]["res"]["research"] = float(empires[e]["res"]["research"]) + points
+		return
+	for f in busy:
+		var t: String = empires[e]["researching"][f]
+		empires[e]["progress"][t] = float(empires[e]["progress"].get(t, 0.0)) + points / busy.size()
+		_check_done(e, f)
+
+
+func _check_done(e: int, field: String) -> void:
+	var t: String = empires[e]["researching"].get(field, "")
+	if t == "" or float(empires[e]["progress"].get(t, 0.0)) < float(TECHS[t]["cost"]):
+		return
+	var spare := float(empires[e]["progress"][t]) - float(TECHS[t]["cost"])
+	empires[e]["progress"].erase(t)
+	empires[e]["tech"][t] = day
+	empires[e]["researching"][field] = ""
+	empires[e]["res"]["research"] = float(empires[e]["res"]["research"]) + spare
+	_bonuses.erase(e)
+	tech_learned.emit(e, t)
+	if e == 0:
+		_news("Research done: %s." % TECHS[t]["name"], true)
+		_due(RESEARCH)
+		_due(TOP)
+	if TECHS[t].get("wins", false) and winner < 0:
+		winner = e
+		_news("%s made the %s and wins the game!" % [empires[e]["name"], TECHS[t]["name"]], true)
+		game_won.emit(e)
+		if _panel_exists(PANEL):
+			_build_window()
+
+
+# What an empire's research adds up to, for one effect: kept until it learns more.
+var _bonuses := {}
+
+
+func _bonus(e: int, key: String, sub := "") -> float:
+	if e < 0 or e >= empires.size():
+		return 0.0
+	if not _bonuses.has(e):
+		var sum := {}
+		for t in empires[e]["tech"]:
+			var fx: Dictionary = TECHS[t].get("fx", {})
+			for k in fx:
+				if fx[k] is Dictionary:
+					for d in fx[k]:
+						sum[k + ":" + d] = float(sum.get(k + ":" + d, 0.0)) + float(fx[k][d])
+				else:
+					sum[k] = float(sum.get(k, 0.0)) + float(fx[k])
+		_bonuses[e] = sum
+	return float(_bonuses[e].get(key if sub == "" else key + ":" + sub, 0.0))
+
+
+# The rivals pick the cheapest tech they can in each idle field.
+# What a rival builds next on a world: farms when food runs short, work
+# for idle people, housing when they're near the roof, else in turn.
+func _ai_district(e: int, s: int, p: int) -> String:
+	var pl: Dictionary = stars[s]["planets"][p]
+	var idle := int(floor(float(pl["pop"]))) - jobs_of(pl)
+	if float(income_of(e)["food"]) < 1.0:
+		return "farm"
+	if idle <= 0 and float(pl["pop"]) >= housing_of(s, p) - 1.0:
+		return "housing"
+	return DISTRICT_ORDER[(day / MONTH + s) % 5]
+
+
+func _ai_research(e: int) -> void:
+	for f in FIELDS:
+		if empires[e]["researching"].get(f, "") != "":
+			continue
+		var best := ""
+		for t in TECHS:
+			if TECHS[t]["field"] == f and tech_open(e, t).is_empty() and (best == "" or float(TECHS[t]["cost"]) < float(TECHS[best]["cost"])):
+				best = t
+		if best != "":
+			start_research(e, best)
+
+
+func _research_command(request: Dictionary) -> Dictionary:
+	if not _have_game:
+		return {"ok": false, "error": "there's no game"}
+	if request.has("tech"):
+		var t := String(request["tech"])
+		var why := start_research(0, t)
+		if not why.is_empty():
+			_sound("deny", 0.5)
+			return {"ok": false, "error": why}
+		_research_pick = t
+		_sound("order", 0.5)
+		_due(RESEARCH)
+		return {"ok": true, "researching": empires[0]["researching"].duplicate()}
+	var out := {}
+	for t in TECHS:
+		out[t] = {"name": TECHS[t]["name"], "field": TECHS[t]["field"], "tier": TECHS[t]["tier"], "cost": TECHS[t]["cost"],
+			"state": "known" if has_tech(0, t) else "researching" if empires[0]["researching"].get(TECHS[t]["field"], "") == t else "open" if tech_open(0, t).is_empty() else "locked",
+			"progress": empires[0]["progress"].get(t, 0.0), "does": TECHS[t]["text"]}
+	return {"ok": true, "researching": empires[0]["researching"].duplicate(), "banked": empires[0]["res"]["research"], "techs": out}
+
+
+var _research_pick := ""        # the tech whose text the Research window shows
+
+
+func _show_research() -> Dictionary:
+	if not _has_ui() or not _have_game:
+		return {"ok": false, "error": "the Research window needs vrui and a game"}
+	if _shown(RESEARCH):
+		_hide(RESEARCH)
+		return {"ok": true, "shown": false}
+	_build_research()
+	_hide(CARD)
+	_run({"cmd": "ui_show", "id_panel": RESEARCH, "visible": true})
+	return {"ok": true, "shown": true}
+
+
+# The tree: one tab per field, five columns of tiers, a tech per button.
+func _build_research() -> String:
+	if not _have_game:
+		return ""
+	var els := []
+	var w := RESEARCH_SIZE.x - 0.06
+	var top := RESEARCH_SIZE.y / 2.0 - 0.14
+	var col_w := w / 5.0
+	var income := float(income_of(0)["research"])
+	for f in FIELDS:
+		var page: String = FIELD_LABELS[f]
+		var t_now: String = empires[0]["researching"].get(f, "")
+		var head := "Researching %s: %d / %d (about %s a month)" % [TECHS[t_now]["name"], int(empires[0]["progress"].get(t_now, 0.0)), int(TECHS[t_now]["cost"]),
+			_num(income / maxf(1.0, _busy_fields(0)))] if t_now != "" else "Nothing researched in %s: pick a lit tech." % page
+		els.append({"type": "text", "id": "head_" + f, "page": page, "text": head, "at": [0.0, top + 0.055], "width": w})
+		for tier in range(1, 6):
+			els.append({"type": "text", "id": "tier_%s_%d" % [f, tier], "page": page, "text": "Tier %d" % tier, "color": "muted",
+				"at": [-w / 2.0 + col_w * (tier - 0.5), top], "width": col_w})
+			var row := 0
+			for t in TECHS:
+				if TECHS[t]["field"] != f or int(TECHS[t]["tier"]) != tier:
+					continue
+				var color := "#2a2e38"
+				if has_tech(0, t):
+					color = "ok"
+				elif t_now == t:
+					color = "accent"
+				elif tech_open(0, t).is_empty():
+					color = "button"
+				els.append({"type": "button", "id": "t_" + t, "page": page, "label": _fit(TECHS[t]["name"]),
+					"at": [-w / 2.0 + col_w * (tier - 0.5), top - 0.07 - row * 0.075], "size": [col_w - 0.012, 0.062], "color": color,
+					"action": {"cmd": "soular_do", "act": "tech", "tech": t}})
+				row += 1
+		var pick := _research_pick if TECHS.has(_research_pick) and TECHS[_research_pick]["field"] == f else ""
+		var about := "Press a tech to read about it; press a lit one again to research it.\nGreen: known. Blue: being researched. Grey: needs the tier before."
+		if pick != "":
+			var state := "Known." if has_tech(0, pick) else "Being researched." if t_now == pick else tech_open(0, pick).capitalize() if not tech_open(0, pick).is_empty() else "Press again to research it."
+			about = "%s (tier %d, %d research)\n%s\n%s" % [TECHS[pick]["name"], TECHS[pick]["tier"], TECHS[pick]["cost"], TECHS[pick]["text"], state]
+		els.append({"type": "text", "id": "about_" + f, "page": page, "text": about, "at": [0.0, -RESEARCH_SIZE.y / 2.0 + 0.1], "width": w})
+	var problem := _put_panel(RESEARCH, "Research", RESEARCH_SIZE, els, {"pages": FIELDS.map(func(f): return FIELD_LABELS[f])})
+	if not problem.is_empty():
+		push_warning("SOUL-ar: " + problem)
+	return problem
+
+
+func _busy_fields(e: int) -> int:
+	var n := 0
+	for f in FIELDS:
+		if empires[e]["researching"].get(f, "") != "":
+			n += 1
+	return n
+
+
+# A tech button: the first press shows what it does, the next one starts it.
+func _press_tech(t: String) -> Dictionary:
+	if not TECHS.has(t):
+		return {"ok": false, "error": "no such tech"}
+	if _research_pick == t and tech_open(0, t).is_empty():
+		return _research_command({"tech": t})
+	_research_pick = t
+	_sound("tick", 0.4)
+	_due(RESEARCH)
+	return {"ok": true, "showing": t}
 
 
 # --- Orders -----------------------------------------------------------------------------
@@ -1954,6 +2468,8 @@ func _build_command(request: Dictionary) -> Dictionary:
 		problem = build_district(0, s, p, int(request["slot"]), String(request.get("district", "")))
 	elif request.has("defence"):
 		problem = build_defence(0, s, p, String(request["defence"]))
+	elif request.has("building"):
+		problem = build_building(0, s, p, String(request["building"]))
 	else:
 		problem = "give ship (%s), slot with district, or defence (platform, shield)" % ", ".join(SHIP_ORDER)
 	if not problem.is_empty():
@@ -1979,7 +2495,7 @@ func build_ship(e: int, s: int, p: int, kind: String) -> String:
 	if not _afford(e, SHIPS[kind]["cost"]):
 		return "not enough: a %s costs %s" % [SHIPS[kind]["name"], _cost_text(SHIPS[kind]["cost"])]
 	_pay(e, SHIPS[kind]["cost"])
-	pl["yard"] = {"kind": kind, "left": float(SHIPS[kind]["days"])}
+	pl["yard"] = {"kind": kind, "left": ceilf(float(SHIPS[kind]["days"]) * (1.0 - _bonus(e, "yard")))}
 	return ""
 
 
@@ -2118,7 +2634,7 @@ func _fly(ship: Dictionary) -> void:
 	if not ship["path"].is_empty():
 		var from: Vector2 = stars[ship["at"]]["pos"]
 		var to: Vector2 = stars[ship["path"][0]]["pos"]
-		ship["prog"] += float(SHIPS[ship["kind"]]["speed"])
+		ship["prog"] += ship_speed(ship)
 		if ship["prog"] >= from.distance_to(to):
 			ship["prog"] = 0.0
 			ship["at"] = ship["path"].pop_front()
@@ -2173,6 +2689,7 @@ func _fly(ship: Dictionary) -> void:
 				return
 			var pl: Dictionary = stars[s]["planets"][p]
 			pl["owner"] = e
+			pl["pop"] = COLONY_POP
 			_owners_changed()
 			ships.erase(ship)
 			_map_due = true
@@ -2239,6 +2756,18 @@ func _work_planet(e: int, s: int, p: int) -> void:
 				_news("%s launched at %s." % [ship["name"], pl["name"]], true)
 		if e == 0 and selected.get("planet", -1) == p and selected.get("star", -1) == s:
 			_due(CARD)
+	var r: Dictionary = pl.get("raising", {})
+	if not r.is_empty():
+		r["left"] -= 1.0
+		if r["left"] <= 0.0:
+			pl["raising"] = {}
+			if pl["buildings"].size() < MAX_BUILDINGS and not r["kind"] in pl["buildings"]:
+				pl["buildings"].append(r["kind"])
+			if e == 0:
+				_news("%s raised on %s." % [BUILDINGS[r["kind"]]["name"], pl["name"]])
+				_due(TOP)
+		if e == 0 and selected.get("planet", -1) == p and selected.get("star", -1) == s:
+			_due(CARD)
 	var w: Dictionary = pl.get("works", {})
 	if not w.is_empty():
 		w["left"] -= 1.0
@@ -2247,8 +2776,8 @@ func _work_planet(e: int, s: int, p: int) -> void:
 			if w["kind"] == "platform":
 				pl["platforms"] = float(pl.get("platforms", 0.0)) + PLATFORM_HP
 			else:
-				pl["shield_max"] = SHIELD_MAX
-				pl["shield"] = SHIELD_MAX
+				pl["shield_max"] = SHIELD_MAX * (1.0 + _bonus(e, "shield"))
+				pl["shield"] = pl["shield_max"]
 			_map_due = true
 			if e == 0:
 				_news("%s finished over %s." % [DEFENCES[w["kind"]]["name"], pl["name"]])
@@ -2257,7 +2786,7 @@ func _work_planet(e: int, s: int, p: int) -> void:
 	# Mending when nobody fired on it today
 	if int(pl.get("hit", -1)) != day:
 		if float(pl.get("shield", 0.0)) < float(pl.get("shield_max", 0.0)):
-			pl["shield"] = minf(float(pl["shield_max"]), float(pl["shield"]) + SHIELD_REGEN)
+			pl["shield"] = minf(float(pl["shield_max"]), float(pl["shield"]) + SHIELD_REGEN * (1.0 + _bonus(e, "shield")))
 		if float(pl.get("integrity", 100.0)) < 100.0:
 			pl["integrity"] = minf(100.0, float(pl["integrity"]) + INTEGRITY_REGEN)
 
@@ -2266,7 +2795,11 @@ func _month() -> void:
 	for e in empires.size():
 		var inc := income_of(e)
 		for r in RES:
+			if r == "research":
+				continue  # into the fields being researched (or the bank)
 			empires[e]["res"][r] = maxf(0.0, float(empires[e]["res"][r]) + float(inc[r]))
+		_research(e, float(inc["research"]))
+		_grow(e)
 		empires[e]["trade_last"] = float(empires[e].get("trade", 0.0))
 		empires[e]["trade"] = 0.0
 	_due(TOP)
@@ -2332,12 +2865,18 @@ func _think(e: int) -> void:
 				build_defence(e, home, cap, "shield")
 			elif float(pl.get("platforms", 0.0)) < PLATFORM_HP * 2.0:
 				build_defence(e, home, cap, "platform")
+	_ai_research(e)
 	for c in _colonies_of(e):
 		var pl: Dictionary = stars[c[0]]["planets"][c[1]]
 		if pl.get("building", {}).is_empty() and float(empires[e]["res"]["ore"]) >= 80.0:
 			var free: int = pl["slots"].find("")
 			if free >= 0:
-				build_district(e, c[0], c[1], free, DISTRICT_ORDER[(day / MONTH + c[0]) % DISTRICT_ORDER.size()])
+				var kind := _ai_district(e, c[0], c[1])
+				build_district(e, c[0], c[1], free, kind)
+		if pl.get("raising", {}).is_empty() and pl["buildings"].size() < building_slots(pl):
+			for k in buildings_open(e):
+				if not k in pl["buildings"] and build_building(e, c[0], c[1], k).is_empty():
+					break
 
 
 func _ai_claim_target(e: int, near: int) -> int:
@@ -2422,7 +2961,7 @@ func trade_value(e: int, route: Array) -> float:
 	var v := TRADE_BASE + TRADE_PER_HOP * hops
 	if _has_world(e, route[0]) and _has_world(e, route[1]):
 		v *= TRADE_BOTH_WORLDS
-	return v
+	return v * (1.0 + _bonus(e, "trade"))
 
 
 # Loaded: pay for the goods and set off for the other end.
@@ -2537,8 +3076,8 @@ func build_defence(e: int, s: int, p: int, kind: String) -> String:
 		return "this world is in ruins and can't build"
 	if not pl.get("works", {}).is_empty():
 		return "the orbital works are busy"
-	if kind == "platform" and float(pl.get("platforms", 0.0)) > PLATFORM_HP * (MAX_PLATFORMS - 1):
-		return "%d platforms is the most a world can hold" % MAX_PLATFORMS
+	if kind == "platform" and float(pl.get("platforms", 0.0)) > PLATFORM_HP * (max_platforms(e) - 1):
+		return "%d platforms is the most a world can hold" % max_platforms(e)
 	if kind == "shield" and float(pl.get("shield_max", 0.0)) > 0.0:
 		return "this world has its shield"
 	if not _afford(e, DEFENCES[kind]["cost"]):
@@ -2548,13 +3087,21 @@ func build_defence(e: int, s: int, p: int, kind: String) -> String:
 	return ""
 
 
+func ship_speed(ship: Dictionary) -> float:
+	return float(SHIPS[ship["kind"]]["speed"]) * (1.0 + _bonus(ship["empire"], "speed"))
+
+
+func max_platforms(e: int) -> int:
+	return MAX_PLATFORMS + int(_bonus(e, "platforms"))
+
+
 func platforms_of(pl: Dictionary) -> int:
 	return int(ceil(float(pl.get("platforms", 0.0)) / PLATFORM_HP - 0.001))
 
 
 # Is the ship in this system today (parked there, or passing through)?
 func _in_system(ship: Dictionary) -> bool:
-	return ship["path"].is_empty() or float(ship["prog"]) < float(SHIPS[ship["kind"]]["speed"])
+	return ship["path"].is_empty() or float(ship["prog"]) < ship_speed(ship)
 
 
 # A day of fire: in each system where enemies meet, every warship and every
@@ -2573,12 +3120,12 @@ func _combat() -> void:
 		var fire := []   # [shooter {ship|planet}, empire, damage]
 		for ship in here:
 			if SHIPS[ship["kind"]].has("attack"):
-				fire.append([{"ship": ship["id"]}, ship["empire"], float(SHIPS[ship["kind"]]["attack"]), ship])
+				fire.append([{"ship": ship["id"]}, ship["empire"], float(SHIPS[ship["kind"]]["attack"]) * (1.0 + _bonus(ship["empire"], "attack")), ship])
 		var ps: Array = stars[s]["planets"]
 		for p in ps.size():
 			var n := platforms_of(ps[p])
 			if n > 0 and ps[p]["owner"] >= 0:
-				fire.append([{"planet": p}, ps[p]["owner"], PLATFORM_ATTACK * n, null])
+				fire.append([{"planet": p}, ps[p]["owner"], PLATFORM_ATTACK * n * (1.0 + _bonus(ps[p]["owner"], "attack")), null])
 		var fought := false
 		var hit_ships := {}
 		for f in fire:
@@ -3828,6 +4375,7 @@ func _process(delta: float) -> void:
 				OUT: if _shown(OUT): _build_outliner()
 				SEL: if _shown(SEL): _build_selection()
 				CARD: if _shown(CARD): _build_card()
+				RESEARCH: if _shown(RESEARCH): _build_research()
 		_ui_due.clear()
 	if not running and _ui_due.is_empty():
 		set_process(false)
@@ -3868,7 +4416,8 @@ func _save_game(_always := false, in_background := false) -> String:
 		for o in e["war"]:
 			wars.append([o, e["war"][o]])
 		es.append({"name": e["name"], "color": e["color"].to_html(false), "climate": e["climate"], "home": e["home"], "res": e["res"].duplicate(), "ai": e["ai"],
-			"known": Marshalls.raw_to_base64(e["known"]), "war": wars, "trade": e.get("trade", 0.0), "trade_last": e.get("trade_last", 0.0)})
+			"known": Marshalls.raw_to_base64(e["known"]), "war": wars, "trade": e.get("trade", 0.0), "trade_last": e.get("trade_last", 0.0),
+			"tech": e["tech"].duplicate(), "researching": e["researching"].duplicate(), "progress": e["progress"].duplicate()})
 	var st := []
 	for s in stars.size():
 		var ps := []
@@ -3879,13 +4428,14 @@ func _save_game(_always := false, in_background := false) -> String:
 			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"].duplicate(),
 				"building": pl.get("building", {}).duplicate(true), "yard": pl.get("yard", {}).duplicate(true), "capital": pl.get("capital", false),
 				"platforms": pl.get("platforms", 0.0), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0),
-				"integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}).duplicate(true), "hit": pl.get("hit", -1)})
+				"integrity": pl.get("integrity", 100.0), "works": pl.get("works", {}).duplicate(true), "hit": pl.get("hit", -1),
+				"pop": pl.get("pop", 0.0), "buildings": pl.get("buildings", []).duplicate(), "raising": pl.get("raising", {}).duplicate()})
 		st.append({"owner": stars[s]["owner"], "anomaly": stars[s]["anomaly"], "planets": ps})
 	# Everything above is new or copied, so only the ships, log and alerts
 	# need copying for the background writer (not a deep copy of it all).
 	var data := {"version": SAVE_VERSION, "seed": game_seed, "size": size_name, "shape": shape, "day": day, "speed": speed,
 		"next_ship": _next_ship, "empires": es, "stars": st, "ships": ships.duplicate(true), "log": log_lines.duplicate(), "view": view,
-		"view_star": view_star, "alerts": _alerts.duplicate(true)}
+		"view_star": view_star, "alerts": _alerts.duplicate(true), "winner": winner}
 	DirAccess.make_dir_recursive_absolute(_save_path.get_base_dir())
 	if in_background:
 		_save_task = WorkerThreadPool.add_task(_write_in_background.bind(_save_path, data), false, "SOUL-ar save")
@@ -3919,7 +4469,7 @@ func _load_game() -> bool:
 	if _save_path.is_empty() or _lib == null:
 		return false
 	var got = _lib.read_json(_save_path)
-	if typeof(got) != TYPE_DICTIONARY or not int(got.get("version", 0)) in [1, 2, SAVE_VERSION] or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
+	if typeof(got) != TYPE_DICTIONARY or not int(got.get("version", 0)) in [1, 2, 3, SAVE_VERSION] or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
 		return false
 	game_seed = int(got["seed"])
 	size_name = got["size"]
@@ -3954,6 +4504,17 @@ func _load_game() -> bool:
 				pl[k] = float(d.get(k, pl[k]))
 			pl["works"] = d.get("works", {})
 			pl["hit"] = int(d.get("hit", -1))
+			if d.has("pop"):
+				pl["pop"] = float(d["pop"])
+			elif pl["owner"] >= 0:
+				pl["pop"] = CAPITAL_POP if pl.get("capital", false) else 3.0  # a save from before people: a start
+			var bs := []
+			for b in d.get("buildings", []):
+				if BUILDINGS.has(b) and not b in bs:
+					bs.append(b)
+			pl["buildings"] = bs
+			var rz = d.get("raising", {})
+			pl["raising"] = rz if typeof(rz) == TYPE_DICTIONARY and BUILDINGS.has(rz.get("kind", "")) else {}
 			ps.append(pl)
 		stars[s]["planets"] = ps
 	empires.clear()
@@ -3968,7 +4529,8 @@ func _load_game() -> bool:
 		for w in e.get("war", []):
 			wars[int(w[0])] = int(w[1])
 		empires.append({"name": e["name"], "color": Color(e["color"]), "climate": e["climate"], "home": int(e["home"]), "res": res, "ai": bool(e["ai"]), "known": known,
-			"war": wars, "trade": float(e.get("trade", 0.0)), "trade_last": float(e.get("trade_last", 0.0))})
+			"war": wars, "trade": float(e.get("trade", 0.0)), "trade_last": float(e.get("trade_last", 0.0)),
+			"tech": _known_techs(e.get("tech", {})), "researching": _researching_of(e.get("researching", {})), "progress": _progress_of(e.get("progress", {}))})
 	if empires.is_empty():
 		return false
 	ships.clear()
@@ -4003,11 +4565,40 @@ func _load_game() -> bool:
 		for k in al:
 			_alerts[int(k)] = int(al[k])
 	_shots.clear()
+	_bonuses.clear()
+	winner = int(got.get("winner", -1))
 	selected = {}
 	_day_t = 0.0
 	_owners_changed()
 	_have_game = true
 	return true
+
+
+func _known_techs(d) -> Dictionary:
+	var out := {}
+	if typeof(d) == TYPE_DICTIONARY:
+		for t in d:
+			if TECHS.has(t):
+				out[t] = int(d[t])
+	return out
+
+
+func _researching_of(d) -> Dictionary:
+	var out := {}
+	if typeof(d) == TYPE_DICTIONARY:
+		for f in d:
+			if f in FIELDS and (d[f] == "" or (TECHS.has(d[f]) and TECHS[d[f]]["field"] == f)):
+				out[f] = d[f]
+	return out
+
+
+func _progress_of(d) -> Dictionary:
+	var out := {}
+	if typeof(d) == TYPE_DICTIONARY:
+		for t in d:
+			if TECHS.has(t):
+				out[t] = float(d[t])
+	return out
 
 
 func _ints(d: Dictionary, keys: Array) -> Dictionary:

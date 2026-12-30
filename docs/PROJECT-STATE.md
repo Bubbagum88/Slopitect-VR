@@ -168,6 +168,10 @@ Connecting to the headset over Wi-Fi, syncing modules and reading the log:
   2026-12-12): PC-tested only (zz_soular 75/75). Needs the headset test:
   picking stars with the laser on the holo table, grip pan / zoom, where
   the side windows sit, frame rate at speed 4.
+  Step 3 (people, stability, buildings, research and the Breakthrough win,
+  2026-12-30): PC-tested only (zz_soular 143/143; rivals played 12 years on
+  three galaxies, a Breakthrough came in year 11 to 12). Needs the headset
+  test: reading the Research window and the card's Buildings tab.
 - **Not started:** more shapes (lathe, extrude),
   an asset library, a safe browser, the game-asset extraction catalogue
   (drafted, never committed).
