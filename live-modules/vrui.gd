@@ -170,6 +170,7 @@ signal page_changed(id_panel: String, page: String)
 signal panel_changed(id_panel: String)
 signal focus_changed  # the focused window or input box (focus(), focused_window()) may have changed
 signal pressed(id_panel: String, id_element: String)  # a button, toggle or slider ran its action
+signal apps_changed  # Home's tiles changed (a module came, went or changed its menu_info); ui_apps lists them
 var _reported := {}  # id_panel -> visible, as panel_shown last told it
 var _lib: SlopitectModule
 var _apps_due := false  # the Menu's tiles are looked at again at the end of this frame
@@ -259,6 +260,9 @@ var _pop: Node3D  # the model lifted out of the tile you point at
 var _pop_key := ""
 var _pop_t := 0.0  # seconds since it came out
 var _pop_leaving := false
+var _launching := ""  # the tile last launched (see open_app, _launch_now)
+var _launch_frame := -10
+var _learned := {}  # tile id -> [the windows its command opened]
 
 
 func setup() -> String:
@@ -287,6 +291,10 @@ func setup() -> String:
 	register("ui_reset", _reset, "put the default panels back: optional id_panel for just that one")
 	register("ui_theme_status", _theme_status, "the theme every panel draws with: colours by name and text sizes")
 	register("ui_config", _config, "from the PC only: theme {name: #rrggbb or a text size}, or reset true")
+	register("ui_apps", _apps_command, "every module's tile on Home: id, label, section, its window and whether it's open")
+	register("ui_open", _open_command, "open a module's window (or run its tile's command) by its Home tile: id (ui_apps lists them)")
+	register("ui_close", _close_command, "close a module's window by its Home tile: id")
+	register("ui_toggle", _toggle_command, "open a module's window, or close it if it's open, by its Home tile: id")
 	register("ui_text_size", _text_size_command, "make every window's text smaller or bigger (a comfort setting, so it can change in the headset): size (%s)" % ", ".join(TEXT_SIZES.keys()))
 
 	_ray = RayCast3D.new()
@@ -333,6 +341,13 @@ func _tell(id_panel: String) -> void:
 	var on: bool = index != -1 and panels[index]["visible"]
 	if _reported.get(id_panel, false) != on:
 		_reported[id_panel] = on
+		var launching := _launch_now()
+		if on and not launching.is_empty() and id_panel != HOME and _index_of(id_panel) != -1 and panels[_index_of(id_panel)]["place"] != "hand":
+			# A window this tile's command opened (or that stood in for its own).
+			var learned: Array = _learned.get(launching, [])
+			if not id_panel in learned and not id_panel in app_windows(launching):
+				learned.append(id_panel)
+				_learned[launching] = learned
 		panel_shown.emit(id_panel, on)
 
 
@@ -1060,17 +1075,22 @@ func _scan_apps() -> void:
 				continue
 			found.append({"id": info["id"], "label": info["label"], "order": int(info.get("order", 100)), "group": _group_of(info.get("group", "")),
 				"panel": info.get("panel", ""), "action": info.get("action", {})})
+	# A panel's own "menu" tile goes when a module already has a tile for it.
+	found = found.filter(func(app): return not app["id"].begins_with("panel_") or not found.any(func(other): return other["panel"] == app["panel"] and not other["id"].begins_with("panel_")))
 	found.sort_custom(func(x, y): return [x["order"], x["label"]] < [y["order"], y["label"]])
 	# A tile is lit while its window is open, so that's part of what's drawn.
 	var open := []
 	for app in found:
-		var index := _index_of(app["panel"]) if not app["panel"].is_empty() else -1
-		open.append(index != -1 and panels[index]["visible"])
+		var windows: Array = ([app["panel"]] if not app["panel"].is_empty() else []) + _learned.get(app["id"], [])
+		open.append(windows.any(_shown_now))
 	var signature := JSON.stringify([found, open])
 	if signature == _apps_signature:
 		return
+	var ids_before := _apps.map(func(a): return a["id"])
 	_apps_signature = signature
 	_apps = found
+	if found.map(func(a): return a["id"]) != ids_before:
+		apps_changed.emit()
 	var groups := GROUPS.filter(func(g): return found.any(func(app): return app["group"] == g))
 	for panel in panels:
 		if not panel["apps"]:
@@ -1108,8 +1128,8 @@ func _check_app(info) -> String:
 		return "\"order\" must be a number"
 	if info.has("group") and typeof(info["group"]) != TYPE_STRING:
 		return "\"group\" must be one of %s" % [GROUPS]
-	if info.has("panel") == info.has("action"):
-		return "needs one of \"panel\" (an id_panel to show and hide) or \"action\" (a command)"
+	if not info.has("panel") and not info.has("action"):
+		return "needs \"panel\" (an id_panel to show and hide), \"action\" (a command), or both (the command opens that panel)"
 	if info.has("panel") and not _good_id(info["panel"]):
 		return "\"panel\" must be an id_panel"
 	if info.has("action"):
@@ -1117,30 +1137,114 @@ func _check_app(info) -> String:
 	return ""
 
 
-# A tile shows (or hides) its panel, or runs its command. Opening something
-# closes the launcher, so it isn't left floating in front of what opened.
-func _open_app(launcher: String, id_app: String) -> void:
+# --- Into and out of modules ---------------------------------------------------------
+# The one way into and out of any module's UI: its Home tile. open_app(id)
+# (also ui_open / ui_close / ui_apps, and the tile and hand buttons) shows
+# the tile's window, or runs its command; closing hides that window, just as
+# its close x does, so the module hears panel_shown either way. A tile with
+# an "action" may also name the "panel" it opens; if it doesn't, the window
+# that opens when its command runs is remembered as its own. A tile is lit
+# while its window is open.
+
+# Every window a tile has: the one it names, then any its command (or a
+# module standing in for its window, like the terminal for the chat) opened.
+func app_windows(id_app: String) -> Array:
+	var out := []
 	for app in _apps:
-		if app["id"] != id_app:
-			continue
-		if not app["panel"].is_empty():
-			var index := _index_of(app["panel"])
-			if index == -1:
-				_notice(launcher, "%s: its window isn't there yet" % app["label"])
-				return
-			var opening: bool = not panels[index]["visible"]
-			_set_visible(panels[index], opening)
-			if not opening:
-				return
-		else:
-			var reply: Dictionary = _server.run(_fill_action(app["action"].duplicate(true), launcher))
-			if not reply.get("ok", false) and not reply.get("wait") is SlopitectPending:
-				_notice(launcher, "%s: %s" % [app["label"], reply.get("error", "?")])
-				return
-		var index := _index_of(launcher)
-		if index != -1 and panels[index]["place"] in ["front", "follow"]:
-			_set_visible(panels[index], false)
+		if app["id"] == id_app and not app["panel"].is_empty():
+			out.append(app["panel"])
+	for window in _learned.get(id_app, []):
+		if not window in out:
+			out.append(window)
+	return out
+
+
+# The tile's window that's open, else its first.
+func app_window(id_app: String) -> String:
+	var windows := app_windows(id_app)
+	for window in windows:
+		if _shown_now(window):
+			return window
+	return windows[0] if not windows.is_empty() else ""
+
+
+func app_open(id_app: String) -> bool:
+	return app_windows(id_app).any(_shown_now)
+
+
+func _shown_now(id_panel: String) -> bool:
+	var index := _index_of(id_panel)
+	return index != -1 and panels[index]["visible"]
+
+
+# act: open, close or toggle. Returns the command's reply, or {"ok": true}.
+func open_app(id_app: String, act := "open") -> Dictionary:
+	var found := _apps.filter(func(a): return a["id"] == id_app)
+	if found.is_empty():
+		return {"ok": false, "error": "no tile \"%s\" on Home (ui_apps lists them)" % id_app}
+	var app: Dictionary = found[0]
+	var is_open := app_open(id_app)
+	if act == "toggle":
+		act = "close" if is_open else "open"
+	if act == "close":
+		for window in app_windows(id_app):
+			if _shown_now(window):
+				_set_visible(panels[_index_of(window)], false)
+		return {"ok": true, "window": app_window(id_app)}
+	if is_open:
+		_focus_window(app_window(id_app))
+		return {"ok": true, "window": app_window(id_app)}
+	_launching = id_app
+	_launch_frame = Engine.get_process_frames()
+	if app["action"].is_empty():
+		var index := _index_of(app["panel"])
+		if index == -1:
+			return {"ok": false, "error": "%s: its window isn't there yet" % app["label"]}
+		_set_visible(panels[index], true)
+		return {"ok": true, "window": app_window(id_app)}
+	var reply: Dictionary = _server.run(_fill_action(app["action"].duplicate(true), HOME))
+	if reply.get("ok", false):
+		reply = reply.duplicate()
+		reply["window"] = app_window(id_app)
+	return reply
+
+
+# The tile being launched, for a window that opens this frame or the next
+# (a module that answers at the end of the frame, like the terminal).
+func _launch_now() -> String:
+	return _launching if Engine.get_process_frames() - _launch_frame <= 1 else ""
+
+
+func _apps_command(_request: Dictionary) -> Dictionary:
+	var out := []
+	for app in _apps:
+		out.append({"id": app["id"], "label": app["label"], "section": app["group"], "window": app_window(app["id"]), "open": app_open(app["id"])})
+	return {"ok": true, "apps": out}
+
+
+func _open_command(request: Dictionary) -> Dictionary:
+	return open_app(str(request.get("id", "")), "open")
+
+
+func _close_command(request: Dictionary) -> Dictionary:
+	return open_app(str(request.get("id", "")), "close")
+
+
+func _toggle_command(request: Dictionary) -> Dictionary:
+	return open_app(str(request.get("id", "")), "toggle")
+
+
+# A tile pressed: toggles its window. Opening something closes the
+# launcher, so it isn't left floating in front of what opened.
+func _open_app(launcher: String, id_app: String) -> void:
+	var opening := not app_open(id_app)
+	var reply := open_app(id_app, "toggle")
+	if not reply.get("ok", false) and not reply.get("wait") is SlopitectPending:
+		_notice(launcher, "%s: %s" % [id_app, reply.get("error", "?")])
 		return
+	var index := _index_of(launcher)
+	if opening and index != -1 and launcher != app_window(id_app) and panels[index]["place"] in ["front", "follow"]:
+		_set_visible(panels[index], false)
 
 
 func _type_command(request: Dictionary) -> Dictionary:
@@ -2261,7 +2365,7 @@ func _app_tiles(panel: Dictionary, view: Dictionary) -> Control:
 	grid.add_theme_constant_override("h_separation", _px(GAP))
 	grid.add_theme_constant_override("v_separation", _px(GAP))
 	for app in shown:
-		var open: bool = not app["panel"].is_empty() and _index_of(app["panel"]) != -1 and panels[_index_of(app["panel"])]["visible"]
+		var open := app_open(app["id"])
 		var tile := PanelContainer.new()
 		tile.name = "App_" + app["id"]
 		tile.custom_minimum_size = (cell * PX_PER_M).floor()

@@ -54,6 +54,34 @@ the headset**.
   again. library.gd uses it for every tile (texture on a ball, the model,
   the prefab; a model not downloaded is a card with its thumbnail).
 
+## One way into and out of every module
+
+Every module's UI is reached through its **Home tile** (`menu_info()`), and
+everything else goes the same way: the tile, its hand-menu button (pause.gd
+turns a `hand_info()` button with the same id into `ui_toggle`), and the
+commands below, which the agent and other modules use too.
+
+| Command / function | What it does |
+| --- | --- |
+| `ui_apps` | Every tile: id, label, section, its window, open or not |
+| `ui_open` / `ui_close` / `ui_toggle` `{id}` | Open, close or flip a module's window by its tile id |
+| `ui.open_app(id, act)`, `ui.app_window(id)`, `ui.app_windows(id)`, `ui.app_open(id)` | The same from a module |
+| signal `apps_changed` | The tiles changed |
+
+Opening shows the tile's `panel` or runs its `action`; closing hides the
+tile's windows, exactly as their close x does, so the module hears
+`panel_shown(id, false)` either way. A tile with an `action` may also name
+the `panel` it opens; if it doesn't, the windows that open when its command
+runs (this frame or the next) are remembered as its own, so a game with
+three windows (Rhythm) closes all three, and the chat tile knows the
+terminal stands in for the chat window. A tile is lit while any of its
+windows is open. A panel's own `menu` tile is dropped when a module already
+has a tile for that panel.
+
+`zz_ui_hookups` checks all of this with every module loaded (it found the
+Settings window breaking past 150 elements with everything loaded; settings.gd
+now fills only the section shown).
+
 ## The pieces
 
 ```

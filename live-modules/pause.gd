@@ -59,6 +59,7 @@ func lib_ready(lib) -> void:
 		lib.follow(self, "lib", signal_name, _module_news)
 	lib.follow(self, "vrui", "panel_changed", _panel_changed)
 	lib.follow(self, "vrui", "panel_shown", _panel_shown)
+	lib.follow(self, "vrui", "apps_changed", _check_hand)
 	_check_hand()
 
 
@@ -101,7 +102,8 @@ func _check_hand_now() -> void:
 	var ui := _ui()
 	if ui == null:
 		return
-	var signature := JSON.stringify([ui.get_instance_id(), _has("tools"), _hand_items(), _wrist_buttons(), _hand_statuses().map(func(st): return st["id"])])
+	var tiles: Array = _run({"cmd": "ui_apps"}).get("apps", []).map(func(t): return t["id"])
+	var signature := JSON.stringify([ui.get_instance_id(), _has("tools"), _hand_items(), tiles, _wrist_buttons(), _hand_statuses().map(func(st): return st["id"])])
 	if signature != _hand_signature or not _run({"cmd": "ui_get", "id_panel": HAND_PANEL}).get("ok", false):
 		_hand_signature = signature
 		_build_hand()
@@ -334,8 +336,13 @@ func _build_hand() -> void:
 	if _has("tools"):
 		buttons.append(_button("undo", "Undo", {"cmd": "tools_undo"}, "button", HAND_BUTTON))
 		buttons.append(_button("redo", "Redo", {"cmd": "tools_redo"}, "button", HAND_BUTTON))
+	# A button for a module that has a Home tile goes the same way in and
+	# out as the tile (vrui's ui_toggle), so both open and close it alike.
+	var tiles: Array = _run({"cmd": "ui_apps"}).get("apps", []).map(func(t): return t["id"])
 	for info in _hand_items():
 		var action: Dictionary = info["action"] if info.has("action") else {"cmd": "pause_do", "act": "toggle_panel", "panel": info["panel"]}
+		if info["id"] in tiles:
+			action = {"cmd": "ui_toggle", "id": info["id"]}
 		buttons.append(_button("m_" + str(info["id"]).left(30), str(info["label"]), action, "button", HAND_BUTTON))
 	for button in _wrist_buttons():
 		buttons.append(_button("w_" + str(button["id"]).left(30), str(button.get("label", button["id"])), button["action"], "button", HAND_BUTTON))

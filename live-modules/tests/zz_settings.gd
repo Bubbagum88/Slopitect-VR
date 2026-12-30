@@ -62,8 +62,14 @@ func _go() -> void:
 	_check("never polls", not settings.has_method("_process"))
 	var r = await _r({"cmd": "settings_do", "act": "toggle"})
 	_check("window opens", r.ok and (await _r({"cmd": "ui_get", "id_panel": "settings"})).panel.visible, r)
+	var panel: Dictionary = (await _r({"cmd": "ui_get", "id_panel": "settings"})).panel
+	_check("a sidebar of sections, Other last", panel.get("sidebar", false) and panel.pages[-1] == "Other" and "Look" in panel.pages and "Move" in panel.pages, panel.pages)
+	await _r({"cmd": "ui_page", "id_panel": "settings", "page": "Look"})
 	var ids = await _ids()
-	_check("sections drawn", "zz_settings_flag" in ids and "hands_skin" in ids, ids)
+	_check("Look: the hands' part, and only that section's", "hands_skin" in ids and not "zz_settings_flag" in ids and not "controls_turn" in ids, ids)
+	await _r({"cmd": "ui_page", "id_panel": "settings", "page": "Other"})
+	ids = await _ids()
+	_check("Other: a module that names no section", "zz_settings_flag" in ids and not "hands_skin" in ids, ids)
 	r = await _r({"cmd": "ui_press", "id_panel": "settings", "id_element": "zz_settings_flag"})
 	_check("toggle through the window", r.ok and _toggle == true, r)
 	_check("bad value refused", not (await _r({"cmd": "settings_set", "module": "zz_settings", "id_setting": "flag", "value": "yes"})).ok)
@@ -81,6 +87,7 @@ func _go() -> void:
 	_lib.touch(self)
 
 	# Modules coming and going.
+	await _r({"cmd": "ui_page", "id_panel": "settings", "page": "Look"})
 	await _r({"cmd": "code_unload", "name": "hands"})
 	await _frames(2)
 	_check("unloaded module's section goes", not "hands_skin" in await _ids())
@@ -91,6 +98,7 @@ func _go() -> void:
 	await _frames(2)
 	_check("hands setting through the window, ticked", r.ok and (await _r({"cmd": "hands_status"})).settings.skin.to_lower() == "#5c3a24", r)
 	await _r({"cmd": "hands_config", "reset": true})
+	await _r({"cmd": "ui_page", "id_panel": "settings", "page": "Other"})
 
 	# Closed: changes don't redraw it; opened: drawn fresh.
 	await _r({"cmd": "settings_do", "act": "toggle"})
