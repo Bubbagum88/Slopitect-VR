@@ -71,6 +71,8 @@ func setup() -> String:
 
 var _lib: SlopitectModule
 var _avatar_module: SlopitectModule  # the avatar while it's loaded
+var _avatar_root: Node3D  # its root() and body(), asked once when it comes (it makes them once)
+var _avatar_body: Node3D
 
 
 func lib_ready(lib) -> void:
@@ -81,11 +83,15 @@ func lib_ready(lib) -> void:
 
 func _avatar_here(avatar: SlopitectModule) -> void:
 	_avatar_module = avatar if avatar.has_method("root") else null
+	_avatar_root = null
+	_avatar_body = null
 	set_process(_avatar_module != null)
 
 
 func _avatar_gone(_old: SlopitectModule) -> void:
 	_avatar_module = null
+	_avatar_root = null
+	_avatar_body = null
 	_mode = "free"
 	_show_rings(false)
 	set_process(false)
@@ -343,14 +349,18 @@ func _root() -> Node3D:
 	var avatar := _avatar()
 	if avatar == null:
 		return null
-	var root = avatar.call("root")
-	return root if root is Node3D and (root as Node3D).is_inside_tree() else null
+	if not is_instance_valid(_avatar_root):
+		var root = avatar.call("root")
+		_avatar_root = root if root is Node3D else null
+	return _avatar_root if _avatar_root != null and _avatar_root.is_inside_tree() else null
 
 
 func _middle(root: Node3D) -> Vector3:
-	var avatar := _avatar()
-	var body = avatar.call("body") if avatar else null
-	return (body as Node3D).global_position if body is Node3D else root.global_position
+	if not is_instance_valid(_avatar_body):
+		var avatar := _avatar()
+		var body = avatar.call("body") if avatar and avatar.has_method("body") else null
+		_avatar_body = body if body is Node3D else null
+	return _avatar_body.global_position if _avatar_body != null else root.global_position
 
 
 func _make_ring() -> MeshInstance3D:

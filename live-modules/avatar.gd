@@ -155,6 +155,7 @@ var _state_left := 0.0  # seconds until the state goes back to idle; 0 keeps it
 var _emotion := "neutral"
 var _emotion_left := 0.0
 var _face := EMOTIONS["neutral"].duplicate()  # eases toward the emotion's face
+var _face_settled := ""  # the emotion _face has reached (no easing needed until it changes)
 var _outfit := "none"
 var _outfit_top := BODY_SIZE / 2.0
 var _custom_outfits := {}
@@ -446,10 +447,22 @@ func _animate_face(delta: float, state: String) -> void:
 	var emotion := _emotion
 	if emotion == "neutral" and state == "happy":
 		emotion = "happy"
-	var target: Dictionary = EMOTIONS[emotion]
-	var blend := clampf(delta * 8.0, 0.0, 1.0)
-	for key in target:
-		_face[key] = lerpf(_face[key], target[key], blend)
+	if emotion != _face_settled:
+		# Ease each part toward the face; once all have arrived, nothing is
+		# eased again until the emotion changes.
+		var target: Dictionary = EMOTIONS[emotion]
+		var blend := clampf(delta * 8.0, 0.0, 1.0)
+		var arrived := true
+		for key in target:
+			var goal: float = target[key]
+			var now := lerpf(_face[key], goal, blend)
+			if absf(now - goal) < 0.0005:
+				now = goal
+			else:
+				arrived = false
+			_face[key] = now
+		if arrived:
+			_face_settled = emotion
 
 	# Blink every few seconds.
 	_next_blink -= delta
