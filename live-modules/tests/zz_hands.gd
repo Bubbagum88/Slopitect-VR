@@ -38,6 +38,9 @@ func _go() -> void:
 	_check("hands built", hands != null and left != null)
 	_check("status sees controls", (await _r({"cmd": "hands_status"})).get("controls") == true)
 	_check("moving with controls", hands.is_processing())
+	var mesh: MeshInstance3D = left.get_node_or_null("Skeleton/Mesh")
+	_check("one skinned mesh: skin and nails", mesh != null and mesh.mesh != null and mesh.mesh.get_surface_count() == 2 and mesh.skin != null)
+	_check("16 bones", (left.get_node("Skeleton") as Skeleton3D).get_bone_count() == 16)
 	_check("APK box hidden", not ((ctx["left"] as Node).get_node("Mesh") as Node3D).visible)
 
 	# Hidden: idle. Shown again: moving.
@@ -80,22 +83,28 @@ func _go() -> void:
 	await get_tree().create_timer(1.0).timeout
 	var h: Dictionary = hands.get("_hands")[0]
 	_check("fingers at rest count as settled", h.get("settled", false))
-	var bone: Node3D = h["fingers"][1][0]
-	var curled := bone.rotation.x
-	bone.rotation.x = 0.123
+	var skel: Skeleton3D = h["skel"]
+	var bone: int = h["fingers"][1][0]
+	var curled := skel.get_bone_pose_rotation(bone)
+	var poked := Quaternion(Vector3.RIGHT, 0.123)
+	skel.set_bone_pose_rotation(bone, poked)
 	await _frames(3)
-	_check("a settled hand's joints aren't set again", is_equal_approx(bone.rotation.x, 0.123), bone.rotation.x)
-	bone.rotation.x = curled
+	_check("a settled hand's joints aren't set again", skel.get_bone_pose_rotation(bone).is_equal_approx(poked), skel.get_bone_pose_rotation(bone))
+	skel.set_bone_pose_rotation(bone, curled)
 	(h["curl"] as Array)[2] = 0.0  # as if the grip had just been squeezed
 	await _frames(1)
 	_check("a change moves them again", not h.get("settled", true))
 	await get_tree().create_timer(1.0).timeout
-	_check("and they settle again where they belong", h.get("settled", false) and is_equal_approx(bone.rotation.x, curled), [bone.rotation.x, curled])
+	_check("and they settle again where they belong", h.get("settled", false) and skel.get_bone_pose_rotation(bone).is_equal_approx(curled), [skel.get_bone_pose_rotation(bone), curled])
 	ctx["modules"].unload("controls")
 
 	# Colours kept through lib.
 	await _r({"cmd": "hands_colours", "skin": "#5b7bd6"})
 	var saved = JSON.parse_string(FileAccess.get_file_as_string("user://hands.json"))
+	var nail_colours: PackedColorArray = mesh.mesh.surface_get_arrays(1)[Mesh.ARRAY_COLOR]
+	await _r({"cmd": "hands_colours", "nails": "#3b6bff"})
+	nail_colours = (left.get_node("Skeleton/Mesh") as MeshInstance3D).mesh.surface_get_arrays(1)[Mesh.ARRAY_COLOR]
+	_check("nail colour repaints the nails", nail_colours.size() > 0 and nail_colours[0].is_equal_approx(Color.html("#3b6bff")), nail_colours[0] if nail_colours.size() else null)
 	_check("colours saved", typeof(saved) == TYPE_DICTIONARY and saved.get("skin") == "#5b7bd6", saved)
 	await _r({"cmd": "hands_config", "reset": true})
 
@@ -109,7 +118,8 @@ func _go() -> void:
 
 # How bent the fingers are, all bones added up (radians).
 func _curl(hand: Node3D) -> float:
+	var skel: Skeleton3D = hand.get_node("Skeleton")
 	var total := 0.0
-	for n in hand.find_children("*", "Node3D", true, false):
-		total += absf((n as Node3D).rotation.x)
+	for b in skel.get_bone_count():
+		total += absf(skel.get_bone_pose_rotation(b).get_euler().x)
 	return total
