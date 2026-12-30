@@ -127,7 +127,7 @@ func _exit_tree() -> void:
 
 
 func settings_info() -> Dictionary:
-	return {"title": "Speech to text", "order": 41, "settings": [
+	return {"title": "Speech to text", "order": 41, "section": "Speech", "settings": [
 		{"id": "send_to_agent", "type": "toggle", "label": "Send my words straight to the agent", "value": settings["send_to_agent"],
 			"set": {"cmd": "vtt_set", "send_to_agent": "{value}"}},
 		{"id": "min_hold", "type": "slider", "label": "Ignore presses shorter than (s)", "value": settings["min_hold"], "min": 0.2, "max": 3.0, "step": 0.1,

@@ -609,7 +609,7 @@ func settings_info() -> Dictionary:
 		"set": {"cmd": "hands_style", "style": "{value}"}})
 	out.append({"id": "hidden", "type": "toggle", "label": "Hide hands", "value": settings["hidden"],
 		"set": {"cmd": "hands_hide", "hidden": "{value}"}})
-	return {"title": "Hands", "order": 30, "settings": out}
+	return {"title": "Hands", "order": 30, "section": "Look", "settings": out}
 
 
 # Skin and nail colours can change in the headset (isaac's choice,

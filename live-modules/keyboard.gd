@@ -71,7 +71,7 @@ func _exit_tree() -> void:
 
 # A tile on the Menu bar, and a button on the hand menu (like the terminal's).
 func menu_info() -> Dictionary:
-	return {"id": "keyboard", "label": "Keyboard", "order": 55, "panel": PANEL, "tools": true}
+	return {"id": "keyboard", "label": "Keyboard", "order": 55, "group": "agent", "panel": PANEL, "tools": true}
 
 
 func hand_info() -> Dictionary:

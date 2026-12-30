@@ -17,6 +17,43 @@ the headset**. Hover, haptics, the hand window, follow panels, text sizes
 and how fast a SubViewport panel draws on the Quest 1 can only be judged in
 the headset.
 
+## The December 2026 rework: Home, feel and previews
+
+Built 2026-12-30 (isaac: "rework the ui so it feels better... mini 3D
+previews of the assets, spinning when you hover... tactile and
+responsive"). Tested headless and with opengl3 pictures on a PC; **the
+feel (motion, ticks, sounds) and the spinning models are not yet seen on
+the headset**.
+
+- **Home** (`home`, vrui's own panel) replaces the Menu bar and the pause
+  menu: a sidebar of sections (World, Create, Play, Agent, Me, Other, only
+  those with tiles) and the tiles of the one you're on. A module picks its
+  section with `"group"` in `menu_info()` (which may now return a list);
+  anything else goes under Other. A panel with `"menu"` can have `"group"`
+  too. The left home button opens Home on World (pause.gd's Save world,
+  Load, Worlds; settings.gd's Settings; worlds.gd's Files & modules).
+  An old saved `bar` stays as a plain window with an "Old menu" tile.
+- **Sidebar**: any panel with pages can set `"sidebar": true` to put its
+  tabs down the left side (Home, Settings).
+- **Settings** sections come from each module's `settings_info()`
+  `"section"` (Move, Look, Sound, Speech, Games, Agent, others by name,
+  Other last); settings.gd names no module.
+- **Hand menu** = quick bar: Home, Undo, Redo, then each `hand_info()`
+  (Tools, Library, Terminal...).
+- **Feel**: buttons lift and glow on hover, push in on trigger down and run
+  on trigger up while still on them (slide off to cancel); windows grow in
+  and fade out; the laser lights and thickens over anything pressable and
+  the dot shrinks while pressing; slider steps tick. Sounds are made in
+  code and played through audio.gd's UI bus (Menus volume); silent
+  without audio.gd. `ui_press` still runs at once.
+- **Previews**: a button with `"preview": {"module", "id"}` asks that
+  module's `preview(id)` for a Node3D, draws it once into the tile (160 px,
+  kept for the session) and, while pointed at, lifts that model out of the
+  tile, spinning. A node with meta `"still"` false keeps the tile's
+  `"image"` and only lifts out. `ui.reload_preview(module, id)` makes it
+  again. library.gd uses it for every tile (texture on a ball, the model,
+  the prefab; a model not downloaded is a card with its thumbnail).
+
 ## The pieces
 
 ```

@@ -1,47 +1,40 @@
 extends SlopitectModule
 
 # Slopitect live module: pause.
-# The pause menu, on the left home button (the "left_menu" action; this
-# module takes it before the windows do), or its tile on the Menu.
-# It doesn't stop the world; it's the one place for the world and the
-# settings:
-# - Resume closes it.
+# The left home button (the "left_menu" action; this module takes it before
+# the windows do) opens Home, vrui's launcher, on its World section. It
+# doesn't stop the world. World's tiles come from here (menu_info()):
 # - Save world keeps the whole world as a checkpoint (save.gd).
 # - Load lists the newest checkpoints to go back to, and Worlds lists the
-#   saved worlds (projects.gd) to open, each with a back arrow.
-# - Settings opens settings.gd's window, when it's loaded.
-# - All windows opens the Menu bar (every window's tile, and the shapes).
-# - Hand menu shows or hides the hand menu (so does pressing the left
-#   thumbstick in, the "left_stick" action).
-# - Files & modules opens worlds.gd's window, when it's loaded.
-# The hand menu sits above the left controller: Home (this menu), Settings,
-# Undo / Redo (tools.gd's one list for every change), a button for each
-# module with hand_info() (see _hand_items), and the wrist panel's buttons
-# (the shapes, and any you added there): the wrist panel is hidden while
-# this module is loaded, so there's one hand menu. Each button that opens a
+#   saved worlds (projects.gd) to open.
+# Settings and Files & modules have their own tiles there (settings.gd,
+# worlds.gd), and every other window is a tile in Home's other sections.
+# The hand menu sits above the left controller (the left thumbstick
+# pressed in, "left_stick", shows and hides it): Home, Undo / Redo
+# (tools.gd's one list for every change), and a button for each module with
+# hand_info() (see _hand_items): the quick bar. Each button that opens a
 # window closes it again.
-# Each menu is a ui panel ("pause", "pause_load", "pause_worlds",
-# "hand_menu"), kept by the window module like every
-# panel; this fills them again each time the menu opens.
-# A part whose module isn't loaded says so.
+# The menus are vrui panels ("pause_load", "pause_worlds", "hand_menu"),
+# kept by the window module like every panel; this fills them again each
+# time they open. A part whose module isn't loaded says so.
 # The hand menu is built again (once, the next frame) when lib says a module
 # came, went or changed its hand_info() (lib.touch), or the window module
-# says the hand menu or the wrist panel changed; nothing runs per frame. It
-# needs lib for that; without it the pause menu still works.
+# says the hand menu changed; nothing runs per frame. It needs lib for that;
+# without it the menus still work.
 
-const PANEL := "pause"
+const HOME := "home"  # vrui's launcher
+const HOME_SECTION := "World"
 const LOAD_PANEL := "pause_load"
 const WORLDS_PANEL := "pause_worlds"
 const HAND_PANEL := "hand_menu"
-const HAND_COLUMNS := 4  # the hand menu's buttons, four to a row
-const WRIST_PANEL := "wrist"  # the window module's own small hand panel, folded into the hand menu
-const MENUS := [PANEL, LOAD_PANEL, "pause_worlds"]
-const PAGES := {"main": PANEL, "load": LOAD_PANEL, "worlds": "pause_worlds"}
-const OLD_SETTINGS_PANEL := "pause_settings"  # settings.gd took the Settings page over
+const HAND_COLUMNS := 3  # the hand menu's buttons, three to a row
+const WRIST_PANEL := "wrist"  # an old small hand panel: hidden, one hand menu
+const MENUS := [LOAD_PANEL, WORLDS_PANEL]
+const PAGES := {"main": HOME, "load": LOAD_PANEL, "worlds": WORLDS_PANEL}
+const OLD_PANELS := ["pause", "pause_settings"]  # Home took the pause menu over, settings.gd its Settings page
 const HAND_BUTTON := [0.16, 0.07]
 const WIDTH := 0.7
 const BUTTON := [0.7, 0.06]
-const HALF := [0.34, 0.07]  # the main menu's buttons, two to a row
 const MAX_WORLDS := 6
 const MAX_CHECKPOINTS := 6
 
@@ -64,9 +57,8 @@ func lib_ready(lib) -> void:
 		return
 	for signal_name in ["module_loaded", "module_unloaded", "info_changed"]:
 		lib.follow(self, "lib", signal_name, _module_news)
-	for ui_name in ["vrui", "ui"]:
-		lib.follow(self, ui_name, "panel_changed", _panel_changed)
-		lib.follow(self, ui_name, "panel_shown", _panel_shown)
+	lib.follow(self, "vrui", "panel_changed", _panel_changed)
+	lib.follow(self, "vrui", "panel_shown", _panel_shown)
 	_check_hand()
 
 
@@ -109,7 +101,7 @@ func _check_hand_now() -> void:
 	var ui := _ui()
 	if ui == null:
 		return
-	var signature := JSON.stringify([ui.get_instance_id(), _has("tools"), _has("settings"), _hand_items(), _wrist_buttons(), _hand_statuses().map(func(st): return st["id"])])
+	var signature := JSON.stringify([ui.get_instance_id(), _has("tools"), _hand_items(), _wrist_buttons(), _hand_statuses().map(func(st): return st["id"])])
 	if signature != _hand_signature or not _run({"cmd": "ui_get", "id_panel": HAND_PANEL}).get("ok", false):
 		_hand_signature = signature
 		_build_hand()
@@ -117,8 +109,8 @@ func _check_hand_now() -> void:
 		_run({"cmd": "ui_show", "id_panel": WRIST_PANEL, "visible": false})  # one hand menu
 
 
-# The left home button opens and closes the pause menu. This module asks
-# before the windows (0), so the Menu bar is reached from here (All windows).
+# The left home button opens and closes Home on its World section. This
+# module asks before the windows (0).
 func action_order() -> int:
 	return -10
 
@@ -131,8 +123,13 @@ func on_action(action: String, down: bool) -> bool:
 	return true
 
 
-func menu_info() -> Dictionary:
-	return {"id": "pause", "label": "Pause", "order": 0, "action": {"cmd": "pause_do", "act": "toggle"}}
+# Home's World section: saving and going back.
+func menu_info() -> Array:
+	return [
+		{"id": "pause_save", "label": "Save world", "order": 1, "group": "world", "action": {"cmd": "pause_do", "act": "save"}},
+		{"id": "pause_load", "label": "Load", "order": 2, "group": "world", "action": {"cmd": "pause_do", "act": "show", "page": "load"}},
+		{"id": "pause_worlds", "label": "Worlds", "order": 3, "group": "world", "action": {"cmd": "pause_do", "act": "show", "page": "worlds"}},
+	]
 
 
 func _run(request: Dictionary) -> Dictionary:
@@ -148,10 +145,8 @@ func _has(module_name: String) -> bool:
 	return _module(module_name) != null
 
 
-# The window module, by either name (it may be renamed vrui).
 func _ui() -> SlopitectModule:
-	var ui := _module("vrui")
-	return ui if ui != null else _module("ui")
+	return _module("vrui")
 
 
 # --- Commands ------------------------------------------------------------------------
@@ -159,7 +154,7 @@ func _ui() -> SlopitectModule:
 func _do(request: Dictionary) -> Dictionary:
 	match request.get("act"):
 		"toggle":
-			if MENUS.any(_shown):
+			if MENUS.any(_shown) or _shown(HOME):
 				return _hide_all()
 			return _open("main")
 		"show":
@@ -210,19 +205,24 @@ func _status(_request: Dictionary) -> Dictionary:
 	return {"ok": true, "world": world, "line": line}
 
 
-# Shows one of the menus (page) in front of you, and hides the others.
+# Shows Home on World ("main") or one of the menus in front of you, and
+# hides the others.
 func _open(page: String) -> Dictionary:
 	var problem := _build_all()
 	if not problem.is_empty():
 		return {"ok": false, "error": problem}
-	for id_panel in MENUS:
+	for id_panel in MENUS + [HOME]:
 		if id_panel != PAGES[page]:
 			_run({"cmd": "ui_show", "id_panel": id_panel, "visible": false})
+	if page == "main":
+		if not _run({"cmd": "ui_get", "id_panel": HOME}).get("ok", false):
+			return {"ok": false, "error": "there's no Home window (vrui.gd adds it)"}
+		_run({"cmd": "ui_page", "id_panel": HOME, "page": HOME_SECTION})  # fails only if World has nothing on it
 	return _run({"cmd": "ui_show", "id_panel": PAGES[page], "visible": true})
 
 
 func _hide_all() -> Dictionary:
-	for id_panel in MENUS:
+	for id_panel in MENUS + [HOME]:
 		if _shown(id_panel):
 			_run({"cmd": "ui_show", "id_panel": id_panel, "visible": false})
 	return {"ok": true}
@@ -242,11 +242,10 @@ func _shown(id_panel: String) -> bool:
 func _build_all() -> String:
 	if _ui() == null:
 		return "the pause menu needs the ui module"
-	if _run({"cmd": "ui_get", "id_panel": OLD_SETTINGS_PANEL}).get("ok", false):
-		_run({"cmd": "ui_remove", "id_panel": OLD_SETTINGS_PANEL})
-	# The sub-menus first: the main menu's "open" buttons name them.
-	for built in [[LOAD_PANEL, "Load", _load_elements()], [WORLDS_PANEL, "Worlds", _worlds_elements()],
-			[PANEL, "Paused", _main_elements()]]:
+	for old in OLD_PANELS:
+		if _run({"cmd": "ui_get", "id_panel": old}).get("ok", false):
+			_run({"cmd": "ui_remove", "id_panel": old})
+	for built in [[LOAD_PANEL, "Load", _load_elements()], [WORLDS_PANEL, "Worlds", _worlds_elements()]]:
 		var problem := _put(built[0], built[1], built[2])
 		if not problem.is_empty():
 			return problem
@@ -272,35 +271,6 @@ func _button(id: String, label: String, action: Dictionary, color := "button", s
 	return {"type": "button", "id": id, "label": label.left(40), "size": size, "action": action, "color": color}
 
 
-func _opener(id: String, label: String, to: String, size := HALF) -> Dictionary:
-	return {"type": "button", "id": id, "label": label, "size": size, "open": to}
-
-
-func _main_elements() -> Array:
-	# Wide, with the buttons two to a row, so the menu isn't a tall column.
-	var buttons := [
-		_button("resume", "Resume", {"cmd": "pause_do", "act": "hide"}, "accent", HALF),
-		_button("save", "Save world", {"cmd": "pause_do", "act": "save"}, "ok", HALF) if _has("save") else _text("save_missing", "Load save.gd to save.", "muted", 26, HALF[0]),
-		_opener("load", "Load", LOAD_PANEL),
-		_opener("worlds_list", "Worlds", WORLDS_PANEL),
-	]
-	if _has("settings"):
-		# settings.gd fills its window, which opens in this menu's place.
-		buttons.append({"type": "button", "id": "settings", "label": "Settings", "size": HALF,
-			"action": {"cmd": "settings_do", "act": "refresh"}, "open": "settings"})
-	buttons.append(_opener("windows", "All windows", "bar"))
-	buttons.append(_button("hand", "Hand menu", {"cmd": "pause_do", "act": "hand_menu"}, "button", HALF))
-	if _has("worlds"):
-		# Opens in this menu's place, with a back arrow to it.
-		var worlds := _button("worlds", "Files & modules", {"cmd": "worlds_do", "act": "show"}, "button", HALF)
-		worlds["open"] = "worlds"
-		buttons.append(worlds)
-	return [
-		{"type": "text", "id": "where", "width": WIDTH, "font_size": 26, "color": "muted", "source": {"cmd": "pause_status", "field": "line"}},
-		{"type": "grid", "id": "main_buttons", "columns": 2, "children": buttons},
-	]
-
-
 func _worlds_elements() -> Array:
 	var out := []
 	if not _has("projects"):
@@ -317,10 +287,10 @@ func _worlds_elements() -> Array:
 	return out
 
 
-# The hand menu: a few big buttons above the left controller, at the hand
-# window's half scale: Home, Settings, Undo / Redo, then a button for each
-# loaded module with hand_info() (the terminal, the Tools menu, the
-# Library's Textures / Assets / Prefabs). hand_info() returns {"id", "label",
+# The hand menu, the quick bar: a few big buttons above the left
+# controller, at the hand window's half scale: Home, Undo / Redo, then a
+# button for each loaded module with hand_info() (the Tools menu, the
+# Library, the terminal...). hand_info() returns {"id", "label",
 # "order" (optional, lower first), and "panel": an id_panel it shows and
 # hides, or "action": a command}, or a list of those for several buttons.
 # Only the elements change after the menu is first added, so a hand menu
@@ -361,8 +331,6 @@ func _hand_statuses() -> Array:
 
 func _build_hand() -> void:
 	var buttons := [_button("home", "Home", {"cmd": "pause_do", "act": "toggle"}, "accent", HAND_BUTTON)]
-	if _has("settings"):
-		buttons.append(_button("settings", "Settings", {"cmd": "settings_do", "act": "toggle"}, "button", HAND_BUTTON))
 	if _has("tools"):
 		buttons.append(_button("undo", "Undo", {"cmd": "tools_undo"}, "button", HAND_BUTTON))
 		buttons.append(_button("redo", "Redo", {"cmd": "tools_redo"}, "button", HAND_BUTTON))
@@ -387,14 +355,15 @@ func _build_hand() -> void:
 		_run({"cmd": "ui_show", "id_panel": WRIST_PANEL, "visible": false})
 
 
-# The wrist panel's buttons that run a command, to go on the hand menu.
+# Buttons you added to the old wrist panel, to go on the hand menu (its
+# shapes are on Home's Create section now).
 func _wrist_buttons() -> Array:
 	var out := []
 	var stack: Array = _run({"cmd": "ui_get", "id_panel": WRIST_PANEL}).get("panel", {}).get("elements", []).duplicate()
 	while not stack.is_empty():
 		var element: Dictionary = stack.pop_front()
 		stack.append_array(element.get("children", []))
-		if element.get("type") == "button" and typeof(element.get("action")) == TYPE_DICTIONARY:
+		if element.get("type") == "button" and typeof(element.get("action")) == TYPE_DICTIONARY and not str(element.get("id")).begins_with("spawn_"):
 			out.append(element)
 	return out
 

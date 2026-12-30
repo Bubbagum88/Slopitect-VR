@@ -107,6 +107,11 @@ func hand_info() -> Dictionary:
 	return {"id": "holster", "label": "Avatar", "order": 30, "action": {"cmd": "holster_toggle"}}
 
 
+# A tile in Home's Me section (vrui.gd).
+func menu_info() -> Dictionary:
+	return {"id": "holster", "label": "Avatar", "order": 30, "group": "me", "action": {"cmd": "holster_toggle"}}
+
+
 # --- Each frame ---------------------------------------------------------------------
 
 func _process(delta: float) -> void:

@@ -341,7 +341,7 @@ func _exit_tree() -> void:
 # --- Menu, Settings, windows ------------------------------------------------------
 
 func menu_info() -> Dictionary:
-	return {"id": "soular", "label": "SOUL-ar", "order": 63, "action": {"cmd": "soular_do", "act": "toggle"}}
+	return {"id": "soular", "label": "SOUL-ar", "order": 63, "group": "play", "action": {"cmd": "soular_do", "act": "toggle"}}
 
 
 func hand_info() -> Dictionary:
@@ -355,7 +355,7 @@ func settings_info() -> Dictionary:
 	var shapes := []
 	for s in SHAPES:
 		shapes.append({"label": SHAPE_LABELS[s], "value": s})
-	return {"title": TITLE, "order": 48, "settings": [
+	return {"title": TITLE, "order": 48, "section": "Games", "settings": [
 		{"id": "size", "type": "choice", "label": "Galaxy size for new games", "value": settings["size"], "options": sizes, "columns": 3,
 			"set": {"cmd": "soular_set", "size": "{value}"}},
 		{"id": "shape", "type": "choice", "label": "Galaxy shape for new games", "value": settings["shape"], "options": shapes, "columns": 4,

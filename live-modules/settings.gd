@@ -7,7 +7,8 @@ extends SlopitectModule
 #
 # A module with settings has a settings_info() function returning
 #   {"title": "Moving", "order": 10 (optional, lower first, 100 by default),
-#    "settings": [a setting, ...]}
+#    "section": "Move" (optional: the window's section it's on; Other if
+#    none), "settings": [a setting, ...]}
 # Each setting is a Dictionary:
 #   "id"      letters, digits and _, unique in the module
 #   "type"    "choice", "slider", "toggle" or "button"
@@ -30,16 +31,17 @@ extends SlopitectModule
 # so only the comfort commands belong here. Each module keeps its own
 # settings across restarts (user://NAME.json); this keeps nothing.
 #
-# The window has tabs (pages), so it's short: each module's section sits
-# on the tab PAGE_OF gives it (PAGE_OTHER if none).
+# The window has a sidebar of sections (vrui pages down the left side), so
+# it's short: each module's part sits in the section its settings_info()
+# names. Sections come in SECTION_ORDER, then any others by name, Other last.
 
 const PANEL := "settings"
 const WIDTH := 0.42
 const FULL := [0.42, 0.055]
 const KINDS := ["choice", "slider", "toggle", "button"]
-const PAGES := ["Move", "Look", "Sound", "Games", "Other", "Speech"]
-const PAGE_OF := {"controls": "Move", "vrui": "Look", "hands": "Look", "avatar": "Look", "audio": "Sound", "beatsaber": "Games", "holdout": "Games", "tts": "Speech", "vtt": "Speech"}
+const SECTION_ORDER := ["Move", "Look", "Sound", "Speech", "Games", "Agent"]
 const PAGE_OTHER := "Other"
+const MAX_SECTIONS := 8  # vrui's most pages
 
 var _signature := ""  # what the window was last drawn from
 var _is_open := false  # the window is showing (vrui's panel_shown)
@@ -101,12 +103,12 @@ func _exit_tree() -> void:
 
 
 func menu_info() -> Dictionary:
-	return {"id": "settings", "label": "Settings", "order": 5, "action": {"cmd": "settings_do", "act": "toggle"}}
+	return {"id": "settings", "label": "Settings", "order": 8, "group": "world", "action": {"cmd": "settings_do", "act": "toggle"}}
 
 
 # Its own section: the agent lives in the APK, which can't declare settings.
 func settings_info() -> Dictionary:
-	return {"title": "The agent", "order": 900, "settings": [
+	return {"title": "The agent", "order": 900, "section": "Agent", "settings": [
 		{"id": "new_conversation", "type": "button", "label": "New conversation", "set": {"cmd": "settings_do", "act": "new_conversation"}},
 	]}
 
@@ -116,8 +118,7 @@ func _run(request: Dictionary) -> Dictionary:
 
 
 func _ui() -> SlopitectModule:
-	var ui: SlopitectModule = ctx["modules"].module("vrui")
-	return ui if ui != null else ctx["modules"].module("ui")
+	return ctx["modules"].module("vrui")
 
 
 # --- What the modules declare ----------------------------------------------------------
@@ -138,7 +139,8 @@ func _sections() -> Array:
 				push_error(report)
 			out.append({"module": str(child.name), "title": str(child.name), "order": 1000, "problem": problem})
 			continue
-		out.append({"module": str(child.name), "title": info["title"], "order": int(info.get("order", 100)), "settings": info["settings"]})
+		out.append({"module": str(child.name), "title": info["title"], "order": int(info.get("order", 100)), "settings": info["settings"],
+			"section": str(info.get("section", PAGE_OTHER)).strip_edges().left(20).capitalize() if str(info.get("section", "")).strip_edges() != "" else PAGE_OTHER})
 	out.sort_custom(func(x, y): return [x["order"], x["title"]] < [y["order"], y["title"]])
 	return out
 
@@ -150,6 +152,8 @@ func _check_info(info) -> String:
 		return "needs \"title\""
 	if info.has("order") and typeof(info["order"]) not in [TYPE_INT, TYPE_FLOAT]:
 		return "\"order\" must be a number"
+	if info.has("section") and typeof(info["section"]) != TYPE_STRING:
+		return "\"section\" must be text (the window's section, like Move or Sound)"
 	if typeof(info.get("settings")) != TYPE_ARRAY:
 		return "needs \"settings\", a list"
 	var ids := []
@@ -313,26 +317,50 @@ func _build() -> String:
 	var exists: bool = _run({"cmd": "ui_get", "id_panel": PANEL}).get("ok", false)
 	if exists and signature == _signature:
 		return ""
-	var elements := _elements(sections)
+	var pages := _pages(sections)
+	var elements := _elements(sections, pages)
 	var reply: Dictionary
 	if exists:
-		# Only the elements and tabs: where you put it stays.
-		reply = _run({"cmd": "ui_update", "id_panel": PANEL, "elements": elements, "pages": PAGES})
+		# Only the elements and sections: where you put it stays.
+		var change := {"cmd": "ui_update", "id_panel": PANEL, "elements": elements, "pages": pages, "sidebar": true}
+		var page = _run({"cmd": "ui_get", "id_panel": PANEL}).get("panel", {}).get("page", "")
+		if not page in pages:
+			change["page"] = pages[0]
+		reply = _run(change)
 	else:
 		reply = _run({"cmd": "ui_add", "id_panel": PANEL, "title": "Settings", "place": "front", "distance": 0.55, "height": -0.2,
-			"chrome": true, "layout": "column", "visible": false, "pages": PAGES, "page": PAGES[0], "elements": elements})
+			"chrome": true, "sidebar": true, "layout": "column", "visible": false, "pages": pages, "page": pages[0], "elements": elements})
 	if not reply.get("ok", false):
 		return "%s: %s" % [PANEL, reply.get("error", "?")]
 	_signature = signature
 	return ""
 
 
-func _elements(sections: Array) -> Array:
+# The sections that have something in them, in SECTION_ORDER, then others
+# by name, Other last (it always is: the PC-only note is there).
+func _pages(sections: Array) -> Array:
+	var named := []
+	for section in sections:
+		var page: String = section.get("section", PAGE_OTHER)
+		if page != PAGE_OTHER and not page in named:
+			named.append(page)
+	named.sort_custom(func(x, y):
+		var a := SECTION_ORDER.find(x)
+		var b := SECTION_ORDER.find(y)
+		return [a if a != -1 else 100, x] < [b if b != -1 else 100, y])
+	named = named.slice(0, MAX_SECTIONS - 1)
+	named.append(PAGE_OTHER)
+	return named
+
+
+func _elements(sections: Array, pages: Array) -> Array:
 	var out := []
 	var ui := _ui()
 	for section in sections:
 		var prefix := "%s_" % section["module"]
-		var page: String = PAGE_OF.get(section["module"], PAGE_OTHER)
+		var page: String = section.get("section", PAGE_OTHER)
+		if not page in pages:
+			page = PAGE_OTHER
 		var part := []
 		if not section.has("problem"):
 			for setting in section["settings"]:
@@ -342,7 +370,7 @@ func _elements(sections: Array) -> Array:
 			# Each module's part is checked alone, so one that the ui module
 			# won't take (a label too long) shows its problem instead of
 			# leaving the whole window empty.
-			var wrong: String = ui.call("check_panel", {"id_panel": PANEL, "chrome": true, "layout": "column", "pages": PAGES, "elements": part}) \
+			var wrong: String = ui.call("check_panel", {"id_panel": PANEL, "chrome": true, "layout": "column", "pages": pages, "elements": part}) \
 				if ui != null and ui.has_method("check_panel") else ""
 			if not wrong.is_empty():
 				section["problem"] = "gave the window something it can't show (%s)" % wrong

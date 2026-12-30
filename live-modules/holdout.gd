@@ -525,7 +525,7 @@ func _exit_tree() -> void:
 # --- Menu, Settings and the window ------------------------------------------------
 
 func menu_info() -> Dictionary:
-	return {"id": "holdout", "label": "Holdout", "order": 61, "action": {"cmd": "holdout_do", "act": "toggle"}}
+	return {"id": "holdout", "label": "Holdout", "order": 61, "group": "play", "action": {"cmd": "holdout_do", "act": "toggle"}}
 
 
 # The hand menu's way in and out: opens the Holdout window (taking you to
@@ -541,7 +541,7 @@ func settings_info() -> Dictionary:
 	var diffs := []
 	for d in DIFFICULTIES:
 		diffs.append({"label": DIFF_LABELS[d], "value": d})
-	return {"title": TITLE, "order": 46, "settings": [
+	return {"title": TITLE, "order": 46, "section": "Games", "settings": [
 		{"id": "map", "type": "choice", "label": "Map", "value": settings["map"], "options": maps, "columns": 2,
 			"set": {"cmd": "holdout_set", "map": "{value}"}},
 		{"id": "difficulty", "type": "choice", "label": "Difficulty", "value": settings["difficulty"], "options": diffs, "columns": 3,

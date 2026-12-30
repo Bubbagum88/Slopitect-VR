@@ -958,7 +958,7 @@ func settings_info() -> Dictionary:
 	var options := []
 	for outfit_name in _all_outfits():
 		options.append({"label": outfit_name, "value": outfit_name})
-	return {"title": "The avatar's outfit", "order": 40, "settings": [
+	return {"title": "The avatar's outfit", "order": 40, "section": "Look", "settings": [
 		{"id": "outfit", "type": "choice", "value": _outfit, "options": options, "columns": 2, "set": {"cmd": "avatar_outfit", "name": "{value}"}},
 		{"id": "body", "label": "Body colour", "type": "choice", "value": _colour_text, "columns": 3, "options": [{"label": "Red", "value": "#e03338", "color": "#e03338"}, {"label": "Blue", "value": "#3b6bff", "color": "#3b6bff"}, {"label": "Green", "value": "#3bd16f", "color": "#3bd16f"}, {"label": "Yellow", "value": "#f2c230", "color": "#f2c230"}, {"label": "Pink", "value": "#ff3b7a", "color": "#ff3b7a"}, {"label": "White", "value": "#f4f4f4", "color": "#f4f4f4"}, {"label": "Orange", "value": "#ff8a3d", "color": "#ff8a3d"}, {"label": "Purple", "value": "#9b59d0", "color": "#9b59d0"}, {"label": "Cyan", "value": "#3bd6e0", "color": "#3bd6e0"}, {"label": "Black", "value": "#16161c", "color": "#16161c"}, {"label": "Brown", "value": "#8b5a2b", "color": "#8b5a2b"}, {"label": "Grey", "value": "#8a9299", "color": "#8a9299"}], "set": {"cmd": "avatar_colour", "color": "{value}"}},
 	]}

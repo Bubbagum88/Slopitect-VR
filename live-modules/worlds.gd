@@ -38,7 +38,7 @@ func _exit_tree() -> void:
 # A tile on the Menu (vrui.gd's launcher). It opens through worlds_do, so the
 # window always shows what's there now.
 func menu_info() -> Dictionary:
-	return {"id": "worlds", "label": "Worlds", "order": 20, "action": {"cmd": "worlds_do", "act": "toggle"}}
+	return {"id": "worlds", "label": "Files & modules", "order": 9, "group": "world", "action": {"cmd": "worlds_do", "act": "toggle"}}
 
 
 func _run(request: Dictionary) -> Dictionary:

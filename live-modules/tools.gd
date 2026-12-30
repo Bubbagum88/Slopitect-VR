@@ -356,6 +356,11 @@ func hand_info() -> Dictionary:
 	return {"id": "tools", "label": "Tools", "order": 10, "panel": PANEL}
 
 
+# A tile in Home's Create section (vrui.gd).
+func menu_info() -> Dictionary:
+	return {"id": "tools", "label": "Tools", "order": 10, "group": "create", "panel": PANEL}
+
+
 func _status(_request: Dictionary) -> Dictionary:
 	var line := "Tool: %s" % (_active if not _active.is_empty() else "none")
 	if _tools.has(_active):
