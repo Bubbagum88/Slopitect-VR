@@ -7,7 +7,7 @@ extends SlopitectModule
 # with Send, and the tools in a column on the right: STOP, New chat (a new
 # conversation), Cls (clear the screen) and the scroll buttons.
 #
-# It doesn't add a second chat window: it fills ui.gd's "chat" panel (Y on
+# It doesn't add a second chat window: it fills vrui.gd's "chat" panel (Y on
 # the left controller, or the Chat tile), keeping its element ids (log,
 # state, line, send, stop, key_R_C), so where you put the window and its
 # button stay. The elements it replaced are kept in user://chat_window.json
@@ -18,7 +18,7 @@ extends SlopitectModule
 # agent wrote it. The screen collects every event as it comes, so it keeps
 # more than the agent's last 40.
 #
-# Needs ui.gd for its window; without it chat_status still works.
+# Needs vrui.gd for its window; without it chat_status still works.
 
 const PANEL := "chat"
 const MARK := "chat_tools"  # an element only this window has
@@ -26,7 +26,7 @@ const ORIGINAL_PATH := "user://chat_window.json"
 const ROWS := 13  # screen lines shown
 const FONT := 24
 const MAX_LINES := 600  # scrollback kept
-const SCROLL_CHARS := 4000  # the most a text element holds (ui.gd's MAX_TEXT)
+const SCROLL_CHARS := 4000  # the most a text element holds (vrui.gd's MAX_TEXT)
 const KEY := 0.045
 const GAP := 0.007
 const ROWS_OF_KEYS := ["1234567890-", "qwertyuiop'", "asdfghjkl?!", "zxcvbnm,./:"]
@@ -35,7 +35,7 @@ const POLL_SECONDS := 0.5
 var _screen: PackedStringArray = []  # laid-out lines, oldest first
 var _seen: Array = []  # agent_status's events at the last look
 var _ui_id := 0
-var _since_poll := POLL_SECONDS
+var _poll_timer: Timer  # reads the agent's events (it has no signals yet)
 var _lib: SlopitectModule
 
 # The conversation on the screen changed (transcript() has it); the terminal's
@@ -46,11 +46,20 @@ signal transcript_changed
 func setup() -> String:
 	register("chat_status", _status, "the chat window: how many lines its screen keeps, and the newest ones")
 	register("chat_clear", _clear_command, "clear the chat window's screen (the conversation itself goes on)")
+	set_process(false)  # nothing runs per frame; the timer reads the agent
+	_poll_timer = Timer.new()
+	_poll_timer.wait_time = POLL_SECONDS
+	_poll_timer.timeout.connect(_poll)
+	add_child(_poll_timer)
+	_poll_timer.start()
+	_poll.call_deferred()
 	return ""
 
 
 # Unloaded, the chat panel gets back what it had before this module filled it.
 func _exit_tree() -> void:
+	if _poll_timer.timeout.is_connected(_poll):
+		_poll_timer.timeout.disconnect(_poll)
 	if ctx["modules"].module(name) != null:
 		return  # the app is closing, not unloading this: the window stays as it is
 	if _ui() == null or not FileAccess.file_exists(ORIGINAL_PATH):
@@ -100,19 +109,10 @@ func _fill() -> void:
 	_ui_id = id
 
 
-# The agent has no signals yet (that's an APK change), so its events are
-# read twice a second; nothing else runs per frame.
-func _process(delta: float) -> void:
-	_since_poll += delta
-	if _since_poll >= POLL_SECONDS:
-		_since_poll = 0.0
-		_poll()
-
-
-# The window module, by either name (it may be renamed vrui).
+# The window module (the agent has no signals yet, an APK change, so _poll
+# reads its events on a timer twice a second; nothing runs per frame).
 func _ui() -> SlopitectModule:
-	var ui: SlopitectModule = ctx["modules"].module("vrui")
-	return ui if ui != null else ctx["modules"].module("ui")
+	return ctx["modules"].module("vrui")
 
 
 func _panel() -> Dictionary:

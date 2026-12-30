@@ -57,4 +57,5 @@ func _go() -> void:
 	await _r({"cmd": "code_load", "name": "vrui"})
 	await _frames(3)
 	_check("vrui reloaded: filled again", "chat_tools" in await _ids("chat"))
+	_check("nothing per frame (the agent is read on a timer)", not chat.is_processing())
 	_done()

@@ -193,6 +193,12 @@ func _show_status() -> void:
 		_status_retry_at = now + 1.0  # no hand menu (yet): pause.gd builds it, with this line
 
 
+# Something changed what the hand menu's line says: _process follows it
+# until the menu shows it, then turns itself off again.
+func _follow_status() -> void:
+	set_process(true)
+
+
 # On while you talk, while words are being turned into text, and until the
 # hand menu shows the latest line; off the rest of the time.
 func _process(_delta: float) -> void:
@@ -237,11 +243,9 @@ func _local_model_path() -> String:
 
 
 # A path inside the Slopitect folder.
+# lib.home(); before lib is there, the APK's files module knows it too.
 func _home_path(path: String) -> String:
-	var files: SlopitectModule = ctx["modules"].module("files")
-	var home: String = files.get("_home") if files else ""
-	if home.is_empty():
-		home = "/sdcard/Slopitect" if OS.get_name() == "Android" else OS.get_user_data_dir() + "/files_home"
+	var home: String = _lib.home() if _lib else String(ctx["modules"].module("files").get("_home"))
 	return home.path_join(path)
 
 
@@ -278,7 +282,7 @@ func _start_listening() -> void:
 	_mic_player.play()
 	_record.set_recording_active(true)
 	_recording = true
-	set_process(true)  # the hand menu line follows; off again once idle
+	_follow_status()
 	_started_at = Time.get_ticks_msec() / 1000.0
 	print("Slopitect vtt: listening")
 
@@ -302,13 +306,13 @@ func _stop_listening() -> void:
 		# Nothing is turned into text: the press was too short to be talking.
 		if sherpa:
 			_busy = true  # until its thread has stopped
-			set_process(true)  # the hand menu line follows; off again once idle
+			_follow_status()
 			_sherpa_end(true)
 		_note("ignored a %.1f s press (shorter than min_hold, %.1f s); hold the trigger while you talk" % [seconds, float(settings["min_hold"])])
 		return
 	if sherpa:
 		_busy = true
-		set_process(true)  # the hand menu line follows; off again once idle
+		_follow_status()
 		_sherpa_end(false)
 		return
 	if settings["vtt_engine"] == "local":
@@ -338,7 +342,7 @@ func _transcribe_local(frames: PackedVector2Array, seconds: float) -> void:
 		language = "en"
 	_local.set("language", LOCAL_LANGUAGES[language])
 	_busy = true
-	set_process(true)  # the hand menu line follows; off again once idle
+	_follow_status()
 	print("Slopitect vtt: heard %.1f s (%d frames at %d Hz), turning it into text on the headset" % [seconds, frames.size(), int(AudioServer.get_mix_rate())])
 	_local_thread = Thread.new()
 	_local_thread.start(_local_work.bind(frames, path))
@@ -663,7 +667,7 @@ func _sherpa_done(report: Dictionary, stream) -> void:
 
 func _transcribe(recording: AudioStreamWAV) -> void:
 	_busy = true
-	set_process(true)  # the hand menu line follows; off again once idle
+	_follow_status()
 	var path := OS.get_cache_dir().path_join("slopitect-speech.wav") if OS.get_cache_dir() != "" else "user://speech.wav"
 	var err := recording.save_to_wav(path)
 	var audio := FileAccess.get_file_as_bytes(path)
@@ -739,7 +743,7 @@ func _deliver(words: String) -> void:
 
 func _note(text: String) -> void:
 	_last = text
-	set_process(true)  # the hand menu line follows; off again once idle
+	_follow_status()
 	print("Slopitect vtt: ", text)
 
 

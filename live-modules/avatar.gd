@@ -88,7 +88,6 @@ const DEFAULT_THEME := {
 	"panel": Color(0.97, 0.97, 0.95),
 	"border": Color(0.15, 0.15, 0.18),
 	"text": Color(0.08, 0.08, 0.1),
-	"accent": Color(0.97, 0.97, 0.95),
 }
 
 # Built-in outfits. Positions are relative to the middle of the body, in
@@ -668,16 +667,12 @@ func _show_page() -> void:
 
 func _theme() -> Dictionary:
 	var colours := DEFAULT_THEME.duplicate()
-	var ui = ctx["modules"].module("vrui")
-	if ui == null or not ui.has_method("theme"):
-		ui = ctx["modules"].module("ui")  # before the rename to vrui (or the old vrui draft)
-	if ui != null and ui.has_method("theme"):
-		var theme: Dictionary = ui.theme()
+	var ui: SlopitectModule = ctx["modules"].module("vrui")
+	if ui != null:
+		var theme: Dictionary = ui.call("theme")
 		for key in colours:
 			if theme.get(key) is Color:
 				colours[key] = theme[key]
-		if theme.get("panel") is Color and not theme.get("accent") is Color:
-			colours["accent"] = theme["panel"]
 	return colours
 
 

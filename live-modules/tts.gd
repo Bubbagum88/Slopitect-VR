@@ -50,7 +50,7 @@ var settings := DEFAULTS.duplicate()
 
 var _seen_reply := ""
 var _last := ""  # what happened last, for tts_status
-var _since_poll := 0.0
+var _reply_timer: Timer  # reads the agent's replies while speak_replies is on
 var _player: AudioStreamPlayer
 var _has_word := RegEx.create_from_string("\\w")  # a piece with no letters or digits ("...") isn't a sentence on its own
 
@@ -77,8 +77,12 @@ func setup() -> String:
 	_load_settings()
 	_player = AudioStreamPlayer.new()
 	add_child(_player)
-	# A reply already there when this loads isn't read out.
-	_seen_reply = String(ctx["server"].run({"cmd": "agent_status"}).get("last_reply", ""))
+	set_process(false)  # on only while there's speech to make or play
+	_reply_timer = Timer.new()
+	_reply_timer.wait_time = POLL_SECONDS
+	_reply_timer.timeout.connect(_check_reply)
+	add_child(_reply_timer)
+	_follow_replies()
 	register("tts_say", _say, "say something aloud: text, optional voice (one from tts_voices); waits for anything already being said")
 	register("tts_stop", _stop_command, "stop speaking, and drop anything waiting to be said")
 	register("tts_voices", _voices_command, "the voices in the %s folder" % VOICES_FOLDER)
@@ -97,6 +101,8 @@ func lib_ready(lib) -> void:
 
 
 func _exit_tree() -> void:
+	if _reply_timer.timeout.is_connected(_check_reply):
+		_reply_timer.timeout.disconnect(_check_reply)
 	if _sherpa_thread and _sherpa_thread.is_started():
 		_sherpa_lock.lock()
 		_sherpa_quit = true
@@ -125,13 +131,28 @@ func settings_info() -> Dictionary:
 	return {"title": "Speech out", "order": 40, "settings": list}
 
 
-func _process(delta: float) -> void:
+# Each frame while there's speech: keeps the player topped up, and turns
+# itself off once everything has been said.
+func _process(_delta: float) -> void:
 	_sherpa_play()
-	_since_poll += delta
-	if _since_poll < POLL_SECONDS:
+	if not speaking() and not _player.playing:
+		set_process(false)
+
+
+# The agent has no signals yet (an APK change), so while replies are read
+# aloud its last reply is checked twice a second; with speak_replies off
+# nothing is checked. A reply already there when this starts isn't read out.
+func _follow_replies() -> void:
+	if not settings["speak_replies"]:
+		_reply_timer.stop()
 		return
-	_since_poll = 0.0
-	# Read the agent's new replies aloud.
+	if not _reply_timer.is_stopped():
+		return
+	_seen_reply = String(ctx["server"].run({"cmd": "agent_status"}).get("last_reply", ""))
+	_reply_timer.start()
+
+
+func _check_reply() -> void:
 	var status: Dictionary = ctx["server"].run({"cmd": "agent_status"})
 	if not status.get("ok", false):
 		return
@@ -221,11 +242,9 @@ func _sherpa_built_in() -> bool:
 
 
 # A path inside the Slopitect folder.
+# lib.home(); before lib is there, the APK's files module knows it too.
 func _home_path(path: String) -> String:
-	var files: SlopitectModule = ctx["modules"].module("files")
-	var home: String = files.get("_home") if files else ""
-	if home.is_empty():
-		home = "/sdcard/Slopitect" if OS.get_name() == "Android" else OS.get_user_data_dir() + "/files_home"
+	var home: String = _lib.home() if _lib else String(ctx["modules"].module("files").get("_home"))
 	return home.path_join(path)
 
 
@@ -290,6 +309,7 @@ func _sherpa_speak(text: String, voice: String, interrupt: bool) -> String:
 		_sherpa_thread = Thread.new()
 		_sherpa_thread.start(_sherpa_work)
 	_sherpa_wake.post()
+	set_process(true)
 	return ""
 
 
@@ -415,7 +435,7 @@ func _sherpa_failed(problem: String) -> void:
 	_note(problem)
 
 
-# Every frame: keeps the player's stream topped up with the sentences made.
+# Each frame while speaking: keeps the player's stream topped up with the sentences made.
 func _sherpa_play() -> void:
 	var now := Time.get_ticks_msec() / 1000.0
 	if _sherpa_at >= _sherpa_sound.size():
@@ -538,6 +558,8 @@ func _change(request: Dictionary) -> Dictionary:
 		_save_settings()
 		if _lib:
 			_lib.touch(self)  # the Settings window shows the new values
+	if changes.has("speak_replies"):
+		_follow_replies()
 	if changes.has("speak_replies") and not settings["speak_replies"]:
 		_stop_command({})
 	if changes.has("tts_sherpa_voice"):
