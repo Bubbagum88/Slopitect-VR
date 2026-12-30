@@ -64,6 +64,7 @@ func lib_ready(lib) -> void:
 		return
 	_is_open = _shown()
 	lib.follow(self, "vrui", "panel_shown", _on_shown)
+	lib.follow(self, "vrui", "page_changed", _on_page)
 	lib.follow(self, "lib", "module_loaded", _on_module)
 	lib.follow(self, "lib", "module_unloaded", _on_module)
 	lib.follow(self, "lib", "info_changed", _on_module)
@@ -74,6 +75,12 @@ func _on_shown(id_panel: String, on: bool) -> void:
 		_is_open = on
 		if on:
 			_redraw_soon()
+
+
+# Another section picked: fill it now, so it isn't empty for a frame.
+func _on_page(id_panel: String, _page: String) -> void:
+	if id_panel == PANEL and _is_open:
+		_build()
 
 
 func _on_module(_module_name: String) -> void:
@@ -313,23 +320,26 @@ func _build() -> String:
 	if _ui() == null:
 		return "the Settings window needs the ui module"
 	var sections := _sections()
-	var signature := JSON.stringify(sections)
-	var exists: bool = _run({"cmd": "ui_get", "id_panel": PANEL}).get("ok", false)
+	var got := _run({"cmd": "ui_get", "id_panel": PANEL})
+	var exists: bool = got.get("ok", false)
+	var pages := _pages(sections)
+	var page = got.get("panel", {}).get("page", "")
+	if not page in pages:
+		page = pages[0]
+	var signature := JSON.stringify([sections, page])
 	if exists and signature == _signature:
 		return ""
-	var pages := _pages(sections)
-	var elements := _elements(sections, pages)
+	# Only the section shown is filled: with every module loaded the whole
+	# lot is more than a window holds (vrui's 150 elements), and it's less
+	# to draw. Picking another section fills that one (_on_page).
+	var elements := _elements(sections, pages).filter(func(e): return e.get("page") == page)
 	var reply: Dictionary
 	if exists:
 		# Only the elements and sections: where you put it stays.
-		var change := {"cmd": "ui_update", "id_panel": PANEL, "elements": elements, "pages": pages, "sidebar": true}
-		var page = _run({"cmd": "ui_get", "id_panel": PANEL}).get("panel", {}).get("page", "")
-		if not page in pages:
-			change["page"] = pages[0]
-		reply = _run(change)
+		reply = _run({"cmd": "ui_update", "id_panel": PANEL, "elements": elements, "pages": pages, "page": page, "sidebar": true})
 	else:
 		reply = _run({"cmd": "ui_add", "id_panel": PANEL, "title": "Settings", "place": "front", "distance": 0.55, "height": -0.2,
-			"chrome": true, "sidebar": true, "layout": "column", "visible": false, "pages": pages, "page": pages[0], "elements": elements})
+			"chrome": true, "sidebar": true, "layout": "column", "visible": false, "pages": pages, "page": page, "elements": elements})
 	if not reply.get("ok", false):
 		return "%s: %s" % [PANEL, reply.get("error", "?")]
 	_signature = signature

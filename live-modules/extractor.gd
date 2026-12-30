@@ -132,7 +132,7 @@ func _exit_tree() -> void:
 
 
 func menu_info() -> Dictionary:
-	return {"id": "extractor", "label": "Extractor", "order": 32, "action": {"cmd": "extract_do", "act": "toggle"}}
+	return {"id": "extractor", "label": "Extractor", "order": 32, "group": "create", "action": {"cmd": "extract_do", "act": "toggle"}}
 
 
 func settings_info() -> Dictionary:
