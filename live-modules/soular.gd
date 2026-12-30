@@ -79,7 +79,7 @@ const TOP_SIZE := Vector2(1.1, 0.16)
 const WORLD := "soular"
 const SETTINGS_PATH := "user://soular.json"
 const SAVE_FILE := "soular.json"
-const SAVE_VERSION := 2           # 1 (step 1) still opens
+const SAVE_VERSION := 3           # 1 (step 1) and 2 (full planets) still open
 const DEFAULTS := {"size": "small", "shape": "spiral", "climate": "temperate", "color": 0, "sounds": true}
 
 # --- The galaxy ---
@@ -1472,6 +1472,14 @@ func _make_planets(rng: RandomNumberGenerator, star: Dictionary) -> Array:
 		var moons := rng.randi_range(0, 3) if climate == "gas" else (1 if rng.randf() < 0.3 else 0)
 		out.append(_planet("%s %s" % [star["name"], ROMAN[i]], climate, size, moons, rng.randf() * TAU))
 	return out
+
+
+# Nobody has touched it: unowned, nothing built or on order, no defences or
+# damage. Saved as just [climate, size, moons]; the rest is _planet's own.
+func _untouched(pl: Dictionary) -> bool:
+	return pl["owner"] == -1 and pl["hit"] == -1 and pl["building"].is_empty() and pl["yard"].is_empty() and pl["works"].is_empty() \
+		and pl["platforms"] == 0.0 and pl["shield"] == 0.0 and pl["shield_max"] == 0.0 and pl["integrity"] == 100.0 \
+		and not pl.get("capital", false) and pl["slots"].count("") == pl["slots"].size()
 
 
 func _planet(planet_name: String, climate: String, size: int, moons: int, phase: float) -> Dictionary:
@@ -3865,6 +3873,9 @@ func _save_game(_always := false, in_background := false) -> String:
 	for s in stars.size():
 		var ps := []
 		for pl in stars[s]["planets"]:
+			if _untouched(pl):
+				ps.append([pl["climate"], pl["size"], pl["moons"]])  # most planets: just what it is
+				continue
 			ps.append({"climate": pl["climate"], "size": pl["size"], "moons": pl["moons"], "owner": pl["owner"], "slots": pl["slots"].duplicate(),
 				"building": pl.get("building", {}).duplicate(true), "yard": pl.get("yard", {}).duplicate(true), "capital": pl.get("capital", false),
 				"platforms": pl.get("platforms", 0.0), "shield": pl.get("shield", 0.0), "shield_max": pl.get("shield_max", 0.0),
@@ -3908,7 +3919,7 @@ func _load_game() -> bool:
 	if _save_path.is_empty() or _lib == null:
 		return false
 	var got = _lib.read_json(_save_path)
-	if typeof(got) != TYPE_DICTIONARY or not int(got.get("version", 0)) in [1, SAVE_VERSION] or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
+	if typeof(got) != TYPE_DICTIONARY or not int(got.get("version", 0)) in [1, 2, SAVE_VERSION] or not got.get("size") in SIZES or not got.get("shape") in SHAPES:
 		return false
 	game_seed = int(got["seed"])
 	size_name = got["size"]
@@ -3925,9 +3936,14 @@ func _load_game() -> bool:
 		var ps := []
 		var saved: Array = st[s]["planets"]
 		for i in saved.size():
-			var d: Dictionary = saved[i]
 			var phase: float = stars[s]["planets"][i]["phase"] if i < stars[s]["planets"].size() else 0.0
-			var pl := _planet("%s %s" % [stars[s]["name"], ROMAN[i]], d["climate"], int(d["size"]), int(d["moons"]), phase)
+			var planet_name := "%s %s" % [stars[s]["name"], ROMAN[i]]
+			if saved[i] is Array:  # untouched (version 3): climate, size, moons
+				var a: Array = saved[i]
+				ps.append(_planet(planet_name, a[0], int(a[1]), int(a[2]), phase))
+				continue
+			var d: Dictionary = saved[i]
+			var pl := _planet(planet_name, d["climate"], int(d["size"]), int(d["moons"]), phase)
 			pl["owner"] = int(d["owner"])
 			pl["slots"] = d["slots"]
 			pl["building"] = _ints(d.get("building", {}), ["slot"])
