@@ -363,6 +363,33 @@ func _go() -> void:
 		_check(pair[0] + " decodes to 8 by 8 red", got != null and got.get_size() == Vector2i(8, 8) and got.get_pixel(4, 4).r > 0.9, got)
 	_check("containers refuse other bytes", ex and ex.call("container_image", "PKM 10 short".to_utf8_buffer()) == null and ex.call("container_image", astc_file.slice(0, 20)) == null)
 
+	# A Godot .pck: its picture is listed and reads back.
+	var pck_png := _png(Color.GREEN)
+	var pck_body := pck_png.duplicate()
+	var pck := PackedByteArray(); pck.resize(104)
+	pck.encode_u32(0, 0x43504447); pck.encode_u32(4, 2); pck.encode_u32(8, 4); pck.encode_u32(12, 7); pck.encode_u32(16, 0)
+	pck.encode_u64(24, 104)
+	var pck_dir_at := 104 + pck_body.size()
+	pck.encode_u64(32, pck_dir_at)
+	pck.append_array(pck_body)
+	var pck_name := "res://art/tile.png".to_utf8_buffer()
+	var pad := (4 - pck_name.size() % 4) % 4
+	var dir := PackedByteArray(); dir.resize(4); dir.encode_u32(0, 1)
+	var rec := PackedByteArray(); rec.resize(4); rec.encode_u32(0, pck_name.size())
+	dir.append_array(rec); dir.append_array(pck_name); dir.resize(dir.size() + pad)
+	var nums := PackedByteArray(); nums.resize(16); nums.encode_u64(0, 0); nums.encode_u64(8, pck_body.size())
+	dir.append_array(nums); dir.resize(dir.size() + 16); dir.resize(dir.size() + 4)
+	pck.append_array(dir)
+	DirAccess.make_dir_recursive_absolute(_home + "/extract/in")
+	_write(_home + "/extract/in/game.pck", pck)
+	r = await _r({"cmd": "extract_do", "act": "open", "source": "game.pck"})
+	for i in 120:
+		if ex._job == "" and ex.entries().size() > 0: break
+		await _frames(2)
+	var tile := _entry("tile.png")
+	_check("a Godot pack lists its pictures", not tile.is_empty() and tile["kind"] == "image", ex.entries().map(func(e): return e["n"]))
+	_check("a Godot pack's picture reads back", not tile.is_empty() and ex.bytes(tile) == pck_png)
+
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")
 	var hash_text := '{"frames": {"coin.png": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}, "rotated": false}, "gem.png": {"frame": {"x": 16, "y": 4, "w": 8, "h": 12}, "rotated": true}}, "meta": {}}'

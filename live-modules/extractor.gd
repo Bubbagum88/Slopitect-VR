@@ -665,6 +665,8 @@ func _open_archive(state: Dictionary, entry: Dictionary, depth: int) -> void:
 			_list_zip(state, real, prefix, depth)
 		"tar":
 			_list_tar(state, real, prefix, depth)
+		"pck":
+			_list_pck(state, real, prefix, depth)
 		"gz":
 			var packed := FileAccess.get_file_as_bytes(real)
 			var unpacked := packed.decompress_dynamic(MAX_GZIP_BYTES, FileAccess.COMPRESSION_GZIP)
@@ -703,6 +705,49 @@ func _tmp_file(state: Dictionary, data: PackedByteArray) -> String:
 	file.store_buffer(data)
 	file.close()
 	return path
+
+
+# A Godot .pck pack (format 2, the layout Godot 4 writes): a header with the
+# base of its file data and its directory, then each file's path, offset
+# (from the base), size and flags. Encrypted files are listed but not read.
+func _list_pck(state: Dictionary, path: String, prefix: String, depth: int) -> void:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null or file.get_length() < 104:
+		return
+	file.seek(4)
+	if file.get_32() != 2:
+		state["problems"].append("%s is a Godot pack this can't read yet" % prefix.trim_suffix("!/"))
+		return
+	file.seek(24)
+	var base := file.get_64()
+	var dir := file.get_64()
+	file.seek(dir)
+	var count := file.get_32()
+	for i in count:
+		if _cancel or state["entries"].size() >= MAX_ENTRIES or file.get_position() >= file.get_length():
+			break
+		var name_len := file.get_32()
+		if name_len == 0 or name_len > 4096:
+			break
+		var name := file.get_buffer(name_len).get_string_from_utf8()
+		file.seek(file.get_position() + (4 - name_len % 4) % 4)
+		var offset := file.get_64()
+		var size := file.get_64()
+		file.seek(file.get_position() + 16)  # md5
+		var flags := file.get_32()
+		name = name.trim_prefix("res://").trim_prefix("/")
+		var at := base + offset
+		if flags & 1 or at + size > file.get_length() or size < 0:
+			state["problems"].append("%s%s is encrypted or out of range, not read" % [prefix, name])
+			_add_entry(state, {"n": prefix + name, "size": maxi(size, 0), "kind": "other", "ext": name.get_extension().to_lower(), "how": "range", "path": path, "inner": "", "off": 0, "len": 0}, depth)
+			continue
+		var head := PackedByteArray()
+		var resume := file.get_position()
+		file.seek(at)
+		head = file.get_buffer(mini(size, 512))
+		file.seek(resume)
+		var sniffed := _sniff(head, name.get_extension().to_lower())
+		_add_entry(state, {"n": prefix + name, "size": size, "kind": sniffed[0], "ext": sniffed[1], "how": "range", "path": path, "inner": "", "off": at, "len": size}, depth)
 
 
 # A zip's files with their sizes, from its central directory; ZIPReader's
@@ -833,6 +878,8 @@ func _sniff(head: PackedByteArray, ext: String) -> Array:
 		return ["image", "dds"]
 	if n >= 4 and head[0] == 0xAB and _ascii(head, 1, 3) == "KTX":
 		return ["image", "ktx"]
+	if n >= 4 and _ascii(head, 0, 4) == "GDPC":
+		return ["archive", "pck"]
 	if n >= 16 and head.slice(0, 4) == PackedByteArray(ASTC_MAGIC):
 		return ["image", "astc"]
 	if n >= 16 and _ascii(head, 0, 4) == "PKM ":
