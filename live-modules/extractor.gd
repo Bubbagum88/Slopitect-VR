@@ -670,6 +670,8 @@ func _open_archive(state: Dictionary, entry: Dictionary, depth: int) -> void:
 			_list_pck(state, real, prefix, depth)
 		"unity":
 			_list_unity(state, real, prefix, depth)
+		"7z":
+			_list_7z(state, real, prefix, depth)
 		"gz":
 			var packed := FileAccess.get_file_as_bytes(real)
 			var unpacked := packed.decompress_dynamic(MAX_GZIP_BYTES, FileAccess.COMPRESSION_GZIP)
@@ -717,6 +719,7 @@ func _tmp_file(state: Dictionary, data: PackedByteArray) -> String:
 # decoded: their objects (textures, sounds, meshes) need Unity's type data,
 # which isn't read yet. LZMA blocks are listed as a problem, not read.
 const UNITY_MAX_BYTES := 256 * 1024 * 1024
+const MAX_7Z_BYTES := 512 * 1024 * 1024
 
 
 func _list_unity(state: Dictionary, path: String, prefix: String, depth: int) -> void:
@@ -1039,6 +1042,613 @@ func vag_stream(data: PackedByteArray) -> AudioStreamWAV:
 	return stream
 
 
+# --- 7z: LZMA, LZMA2 and the 7z container -------------------------------------------------------
+# The LZMA decoder follows the public LZMA spec (range decoder, literal, match
+# and rep coders). It's an inner class so the module stays one file.
+
+class Lzma:
+	extends RefCounted
+	var lc := 3
+	var lp := 0
+	var pb := 2
+	var out := PackedByteArray()
+	var src := PackedByteArray()
+	var ipos := 0
+	var range_v := 0
+	var code := 0
+	var ok := true
+	var state := 0
+	var rep0 := 0
+	var rep1 := 0
+	var rep2 := 0
+	var rep3 := 0
+	var is_match := PackedInt32Array()
+	var is_rep := PackedInt32Array()
+	var is_rep_g0 := PackedInt32Array()
+	var is_rep_g1 := PackedInt32Array()
+	var is_rep_g2 := PackedInt32Array()
+	var is_rep0_long := PackedInt32Array()
+	var pos_slot := PackedInt32Array()
+	var pos_dec := PackedInt32Array()
+	var align_p := PackedInt32Array()
+	var len_p := PackedInt32Array()
+	var rep_len_p := PackedInt32Array()
+	var literal := PackedInt32Array()
+
+	func set_props(d: int) -> bool:
+		if d >= 9 * 5 * 5:
+			return false
+		lc = d % 9
+		d = d / 9
+		lp = d % 5
+		pb = d / 5
+		literal = _filled(0x300 << (lc + lp))
+		return true
+
+	func reset() -> void:
+		is_match = _filled(192)
+		is_rep = _filled(12)
+		is_rep_g0 = _filled(12)
+		is_rep_g1 = _filled(12)
+		is_rep_g2 = _filled(12)
+		is_rep0_long = _filled(192)
+		pos_slot = _filled(256)
+		pos_dec = _filled(115)
+		align_p = _filled(16)
+		len_p = _filled(514)
+		rep_len_p = _filled(514)
+		literal = _filled(literal.size())
+		state = 0
+		rep0 = 0
+		rep1 = 0
+		rep2 = 0
+		rep3 = 0
+
+	func _filled(n: int) -> PackedInt32Array:
+		var a := PackedInt32Array()
+		a.resize(n)
+		a.fill(1024)
+		return a
+
+	# Starts the range decoder on data at from (the first byte is always 0).
+	func start(data: PackedByteArray, from: int) -> void:
+		src = data
+		code = 0
+		for k in 4:
+			code = (code << 8) | _byte_at(from + 1 + k)
+		ipos = from + 5
+		range_v = 0xFFFFFFFF
+
+	func _byte_at(i: int) -> int:
+		return src[i] if i >= 0 and i < src.size() else 0
+
+	func _normalize() -> void:
+		if range_v < 0x1000000:
+			range_v = (range_v << 8) & 0xFFFFFFFF
+			code = ((code << 8) | _byte_at(ipos)) & 0xFFFFFFFF
+			ipos += 1
+
+	func _bit(probs: PackedInt32Array, i: int) -> int:
+		var p := probs[i]
+		var bound := (range_v >> 11) * p
+		var b := 0
+		if code < bound:
+			range_v = bound
+			probs[i] = p + ((2048 - p) >> 5)
+		else:
+			range_v -= bound
+			code -= bound
+			probs[i] = p - (p >> 5)
+			b = 1
+		_normalize()
+		return b
+
+	func _direct(n: int) -> int:
+		var res := 0
+		for k in n:
+			range_v >>= 1
+			var b := 0
+			if code >= range_v:
+				code -= range_v
+				b = 1
+			res = (res << 1) | b
+			_normalize()
+		return res
+
+	func _tree(probs: PackedInt32Array, base: int, n: int) -> int:
+		var m := 1
+		for k in n:
+			m = (m << 1) | _bit(probs, base + m)
+		return m - (1 << n)
+
+	func _tree_rev(probs: PackedInt32Array, base: int, n: int) -> int:
+		var m := 1
+		var sym := 0
+		for k in n:
+			var b := _bit(probs, base + m)
+			m = (m << 1) | b
+			sym |= b << k
+		return sym
+
+	func _len(probs: PackedInt32Array, ps: int) -> int:
+		if _bit(probs, 0) == 0:
+			return _tree(probs, 2 + ps * 8, 3)
+		if _bit(probs, 1) == 0:
+			return 8 + _tree(probs, 130 + ps * 8, 3)
+		return 16 + _tree(probs, 258, 8)
+
+	func _distance(len_state: int) -> int:
+		var slot := _tree(pos_slot, len_state * 64, 6)
+		if slot < 4:
+			return slot
+		var direct_bits := (slot >> 1) - 1
+		var dist := (2 | (slot & 1)) << direct_bits
+		if slot < 14:
+			dist += _tree_rev(pos_dec, dist - slot, direct_bits)
+		else:
+			dist += _direct(direct_bits - 4) << 4
+			dist += _tree_rev(align_p, 0, 4)
+		return dist
+
+	# Decodes until out holds target bytes (or the end marker). Returns ok.
+	func decode(target: int) -> bool:
+		while ok and out.size() < target:
+			var pos := out.size()
+			var ps := pos & ((1 << pb) - 1)
+			if _bit(is_match, state * 16 + ps) == 0:
+				var prev := out[pos - 1] if pos > 0 else 0
+				var lit_state := ((pos & ((1 << lp) - 1)) << lc) + (prev >> (8 - lc))
+				var base := 0x300 * lit_state
+				var sym := 1
+				if state >= 7:
+					var match_byte := out[pos - rep0 - 1] if pos - rep0 - 1 >= 0 else -1
+					if match_byte < 0:
+						ok = false
+						break
+					var same := true
+					while sym < 0x100:
+						var match_bit := (match_byte >> 7) & 1
+						match_byte = (match_byte << 1) & 0xFF
+						var b := _bit(literal, base + ((1 + match_bit) << 8) + sym) if same else _bit(literal, base + sym)
+						sym = (sym << 1) | b
+						if same and match_bit != b:
+							same = false
+				while sym < 0x100:
+					sym = (sym << 1) | _bit(literal, base + sym)
+				out.append(sym & 0xFF)
+				state = 0 if state < 4 else (state - 3 if state < 10 else state - 6)
+				continue
+			var len_v := 0
+			if _bit(is_rep, state) == 0:
+				len_v = _len(len_p, ps)
+				state = 7 if state < 7 else 10
+				var dist := _distance(mini(len_v, 3))
+				if dist == 0xFFFFFFFF:
+					break
+				rep3 = rep2
+				rep2 = rep1
+				rep1 = rep0
+				rep0 = dist
+			else:
+				if _bit(is_rep_g0, state) == 0:
+					if _bit(is_rep0_long, state * 16 + ps) == 0:
+						state = 9 if state < 7 else 11
+						_copy(rep0 + 1, 1, target)
+						continue
+				else:
+					var dist2 := 0
+					if _bit(is_rep_g1, state) == 0:
+						dist2 = rep1
+					else:
+						if _bit(is_rep_g2, state) == 0:
+							dist2 = rep2
+						else:
+							dist2 = rep3
+							rep3 = rep2
+						rep2 = rep1
+					rep1 = rep0
+					rep0 = dist2
+				len_v = _len(rep_len_p, ps)
+				state = 8 if state < 7 else 11
+			_copy(rep0 + 1, len_v + 2, target)
+		return ok
+
+	func _copy(distance: int, length: int, target: int) -> void:
+		var from := out.size() - distance
+		if from < 0 or distance <= 0:
+			ok = false
+			return
+		for k in length:
+			if out.size() >= target:
+				break
+			out.append(out[from + k])
+
+	# LZMA2: chunks of LZMA data, or stored ones, with resets. src is the whole
+	# stream; returns the output (empty when broken).
+	func decode2(data: PackedByteArray, out_size: int) -> PackedByteArray:
+		src = data
+		ipos = 0
+		ok = true
+		var stop := false
+		while ok and not stop:
+			if ipos >= data.size():
+				break
+			var ctrl := data[ipos]
+			ipos += 1
+			if ctrl == 0:
+				break
+			if ctrl == 1 or ctrl == 2:
+				var n := (_byte_at(ipos) << 8 | _byte_at(ipos + 1)) + 1
+				ipos += 2
+				for k in n:
+					out.append(_byte_at(ipos + k))
+				ipos += n
+				continue
+			if ctrl < 0x80:
+				ok = false
+				break
+			var unpacked := ((ctrl & 0x1F) << 16) + (_byte_at(ipos) << 8 | _byte_at(ipos + 1)) + 1
+			var packed := (_byte_at(ipos + 2) << 8 | _byte_at(ipos + 3)) + 1
+			ipos += 4
+			var mode := (ctrl >> 5) & 3
+			if mode >= 2:
+				var d := _byte_at(ipos)
+				ipos += 1
+				if not set_props(d):
+					ok = false
+					break
+			if mode >= 1:
+				reset()
+			var chunk_end := ipos + packed
+			start(data, ipos)
+			ok = decode(out.size() + unpacked) and out.size() <= out_size
+			ipos = chunk_end
+		return out if ok and out.size() == out_size else PackedByteArray()
+
+
+# A cursor over 7z header bytes: 7z numbers, bit vectors and little-endian ints.
+class SzReader:
+	extends RefCounted
+	var d := PackedByteArray()
+	var p := 0
+	var bad := false
+
+	func byte() -> int:
+		if p >= d.size():
+			bad = true
+			return 0
+		p += 1
+		return d[p - 1]
+
+	func num() -> int:
+		var first := byte()
+		var mask := 0x80
+		var value := 0
+		for i in 8:
+			if (first & mask) == 0:
+				return value | ((first & (mask - 1)) << (8 * i))
+			value |= byte() << (8 * i)
+			mask >>= 1
+		return value
+
+	func raw_bits(n: int) -> Array:
+		var out := []
+		var cur := 0
+		for k in n:
+			if k % 8 == 0:
+				cur = byte()
+			out.append((((cur >> (7 - k % 8)) & 1)) == 1)
+		return out
+
+	func bits(n: int) -> Array:
+		if byte() != 0:
+			var all := []
+			all.resize(n)
+			all.fill(true)
+			return all
+		return raw_bits(n)
+
+	func u32() -> int:
+		var v := 0
+		for k in 4:
+			v |= byte() << (8 * k)
+		return v
+
+	func skip(n: int) -> void:
+		p += n
+		if p > d.size():
+			bad = true
+
+	func digests(n: int) -> Array:
+		var defined := bits(n)
+		var out := []
+		for i in n:
+			out.append(u32() if defined[i] else -1)
+		return out
+
+
+# 7z container: unpacked streams of one folder with a single LZMA, LZMA2 or copy coder.
+func _7z_folder(data: PackedByteArray, info: Dictionary, index: int, first_pack: int) -> PackedByteArray:
+	var folder: Dictionary = info["folders"][index]
+	if folder["coders"].size() != 1:
+		return PackedByteArray()
+	var coder: Dictionary = folder["coders"][0]
+	var offset: int = 32 + info["pack_pos"]
+	for i in first_pack:
+		offset += info["pack_sizes"][i]
+	var size: int = info["pack_sizes"][first_pack]
+	if offset < 0 or offset + size > data.size():
+		return PackedByteArray()
+	var packed := data.slice(offset, offset + size)
+	var out_size: int = folder["unpack"][0]
+	var id: PackedByteArray = coder["id"]
+	if id == PackedByteArray([0x00]):
+		return packed.slice(0, out_size)
+	if id == PackedByteArray([0x21]):
+		return lzma2_unpack(packed, out_size)
+	if id == PackedByteArray([0x03, 0x01, 0x01]):
+		var props: PackedByteArray = coder["props"]
+		if props.size() < 5:
+			return PackedByteArray()
+		return lzma_unpack(packed, out_size, props)
+	return PackedByteArray()
+
+
+# A 7z file's streams info: pack position and sizes, folders and their coders,
+# unpacked sizes, and the substreams (files) of each folder.
+func _7z_streams(r: SzReader) -> Dictionary:
+	var info := {"pack_pos": 0, "pack_sizes": [], "folders": [], "subs": [], "sub_sizes": []}
+	var id := r.byte()
+	while not r.bad and id != 0:
+		if id == 0x06:
+			info["pack_pos"] = r.num()
+			var n := r.num()
+			while not r.bad:
+				var pid := r.byte()
+				if pid == 0x00:
+					break
+				if pid == 0x09:
+					for i in n:
+						info["pack_sizes"].append(r.num())
+				elif pid == 0x0A:
+					r.digests(n)
+				else:
+					return {}
+		elif id == 0x07:
+			if r.byte() != 0x0B:
+				return {}
+			var folders := r.num()
+			if r.byte() != 0:
+				return {}
+			for f in folders:
+				var coders := []
+				var total_in := 0
+				var total_out := 0
+				for c in r.num():
+					var flag := r.byte()
+					var cid := PackedByteArray()
+					for k in flag & 0xF:
+						cid.append(r.byte())
+					var nin := 1
+					var nout := 1
+					if flag & 0x10:
+						nin = r.num()
+						nout = r.num()
+					var props := PackedByteArray()
+					if flag & 0x20:
+						var psz := r.num()
+						for k in psz:
+							props.append(r.byte())
+					coders.append({"id": cid, "props": props, "nin": nin, "nout": nout})
+					total_in += nin
+					total_out += nout
+				var bind := []
+				for k in total_out - 1:
+					bind.append([r.num(), r.num()])
+				var packed_in := []
+				var n_packed := total_in - bind.size()
+				if n_packed == 1:
+					for i in total_in:
+						var used := false
+						for b in bind:
+							used = used or b[0] == i
+						if not used:
+							packed_in.append(i)
+							break
+				else:
+					for k in n_packed:
+						packed_in.append(r.num())
+				info["folders"].append({"coders": coders, "bind": bind, "packed_in": packed_in, "unpack": [], "total_out": total_out, "crc": -1})
+			if r.byte() != 0x0C:
+				return {}
+			for f in folders:
+				var folder: Dictionary = info["folders"][f]
+				for k in folder["total_out"]:
+					folder["unpack"].append(r.num())
+			var pid2 := r.byte()
+			if pid2 == 0x0A:
+				var crcs := r.digests(folders)
+				for f in folders:
+					info["folders"][f]["crc"] = crcs[f]
+				pid2 = r.byte()
+			if pid2 != 0x00:
+				return {}
+		elif id == 0x08:
+			var counts := []
+			for f in info["folders"].size():
+				counts.append(1)
+			var pid3 := r.byte()
+			if pid3 == 0x0D:
+				for f in counts.size():
+					counts[f] = r.num()
+				pid3 = r.byte()
+			info["subs"] = counts
+			var sizes := []
+			if pid3 == 0x09:
+				for f in counts.size():
+					var sum := 0
+					for k in counts[f] - 1:
+						var sz := r.num()
+						sizes.append(sz)
+						sum += sz
+					if counts[f] > 0:
+						sizes.append(info["folders"][f]["unpack"][-1] - sum)
+				pid3 = r.byte()
+			else:
+				for f in counts.size():
+					if counts[f] == 1:
+						sizes.append(info["folders"][f]["unpack"][-1])
+			info["sub_sizes"] = sizes
+			if pid3 == 0x0A:
+				var count := 0
+				for f in counts.size():
+					var folder_crc: int = info["folders"][f]["crc"]
+					if not (counts[f] == 1 and folder_crc != -1):
+						count += counts[f]
+				r.digests(count)
+				pid3 = r.byte()
+			if pid3 != 0x00:
+				return {}
+		else:
+			return {}
+		id = r.byte()
+	return info
+
+
+# Reads a 7z archive's header and lists its files (and copies them out).
+func _list_7z(state: Dictionary, path: String, prefix: String, depth: int) -> void:
+	var data := FileAccess.get_file_as_bytes(path)
+	if data.size() < 32 or data.size() > MAX_7Z_BYTES:
+		state["problems"].append("%s is too big or isn't read" % prefix.trim_suffix("!/"))
+		return
+	var next_off := 0
+	var next_size := 0
+	for k in 8:
+		next_off |= data[12 + k] << (8 * k)
+		next_size |= data[20 + k] << (8 * k)
+	if next_size <= 0 or 32 + next_off + next_size > data.size():
+		state["problems"].append("%s has no readable header" % prefix.trim_suffix("!/"))
+		return
+	var r := SzReader.new()
+	r.d = data.slice(32 + next_off, 32 + next_off + next_size)
+	var first := r.byte()
+	if first == 0x17:
+		var streams := _7z_streams(r)
+		if streams.is_empty() or streams["folders"].is_empty():
+			state["problems"].append("%s has a header this can't read" % prefix.trim_suffix("!/"))
+			return
+		var decoded := _7z_folder(data, streams, 0, 0)
+		if decoded.is_empty():
+			state["problems"].append("%s is packed with a method not read yet" % prefix.trim_suffix("!/"))
+			return
+		r = SzReader.new()
+		r.d = decoded
+		first = r.byte()
+	if first != 0x01:
+		state["problems"].append("%s has no header this can read" % prefix.trim_suffix("!/"))
+		return
+	var info := {"pack_pos": 0, "pack_sizes": [], "folders": [], "subs": [], "sub_sizes": []}
+	var id := r.byte()
+	if id == 0x02:
+		while not r.bad and r.byte() != 0:
+			r.skip(r.num())
+		id = r.byte()
+	if id == 0x04:
+		info = _7z_streams(r)
+		id = r.byte()
+	if info["folders"].is_empty() and id != 0x05:
+		id = 0x00
+	var names := []
+	var empty_stream := []
+	var empty_file := []
+	var n_files := 0
+	if id == 0x05:
+		n_files = r.num()
+		var pid := r.byte()
+		while not r.bad and pid != 0x00:
+			var size := r.num()
+			var end := r.p + size
+			if pid == 0x0E:
+				empty_stream = r.raw_bits(n_files)
+			elif pid == 0x0F:
+				var n_empty := 0
+				for b in empty_stream:
+					n_empty += 1 if b else 0
+				empty_file = r.raw_bits(n_empty)
+			elif pid == 0x11:
+				r.byte()
+				var bytes := PackedByteArray()
+				var parts := []
+				for i in n_files:
+					bytes.clear()
+					while not r.bad:
+						var lo := r.byte()
+						var hi := r.byte()
+						if lo == 0 and hi == 0:
+							break
+						bytes.append(lo)
+						bytes.append(hi)
+					parts.append(bytes.get_string_from_utf16())
+				names = parts
+			r.p = end
+			pid = r.byte()
+	if r.bad or names.size() != n_files:
+		state["problems"].append("%s has names this can't read" % prefix.trim_suffix("!/"))
+		return
+	# Folder by folder, the files take their substreams in order.
+	var sub_index := 0
+	var file_bytes := []
+	for f in info["folders"].size():
+		var n_sub: int = info["subs"][f] if f < info["subs"].size() else 1
+		var unpacked := _7z_folder(data, info, f, f)
+		if unpacked.is_empty() and info["folders"][f]["coders"].size() == 1:
+			state["problems"].append("%s has a folder packed with a method not read yet" % prefix.trim_suffix("!/"))
+		var at := 0
+		for s in n_sub:
+			var size: int = info["sub_sizes"][sub_index] if sub_index < info["sub_sizes"].size() else unpacked.size()
+			file_bytes.append(unpacked.slice(at, at + size))
+			at += size
+			sub_index += 1
+	var stream_file := 0
+	var empty_i := 0
+	for i in n_files:
+		var is_empty: bool = empty_stream.size() > i and empty_stream[i]
+		var content := PackedByteArray()
+		if is_empty:
+			var is_empty_file := false
+			if empty_file.size() > empty_i:
+				is_empty_file = empty_file[empty_i]
+			empty_i += 1
+			if not is_empty_file:
+				continue
+		else:
+			if stream_file < file_bytes.size():
+				content = file_bytes[stream_file]
+			stream_file += 1
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			break
+		var name: String = names[i]
+		var sniffed := _sniff(content.slice(0, 512), name.get_extension().to_lower())
+		_add_entry(state, {"n": prefix + name, "size": content.size(), "kind": sniffed[0], "ext": sniffed[1], "how": "file", "path": _tmp_file(state, content) if content.size() > 0 else "", "inner": "", "off": 0, "len": content.size()}, depth)
+
+# Public for tests and other code: LZMA1 (props as in 7z, 5 bytes) and LZMA2 unpacking.
+func lzma_unpack(packed: PackedByteArray, out_size: int, props: PackedByteArray) -> PackedByteArray:
+	if props.size() < 1:
+		return PackedByteArray()
+	var lz := Lzma.new()
+	if not lz.set_props(props[0]):
+		return PackedByteArray()
+	lz.reset()
+	lz.start(packed, 0)
+	if not lz.decode(out_size) or lz.out.size() != out_size:
+		return PackedByteArray()
+	return lz.out
+
+
+func lzma2_unpack(packed: PackedByteArray, out_size: int) -> PackedByteArray:
+	return Lzma.new().decode2(packed, out_size)
+
+
 # A Godot .pck pack (format 2, the layout Godot 4 writes): a header with the
 # base of its file data and its directory, then each file's path, offset
 # (from the base), size and flags. Encrypted files are listed but not read.
@@ -1212,6 +1822,8 @@ func _sniff(head: PackedByteArray, ext: String) -> Array:
 		return ["image", "ktx"]
 	if n >= 4 and _ascii(head, 0, 4) == "GDPC":
 		return ["archive", "pck"]
+	if n >= 6 and head.slice(0, 6) == PackedByteArray([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]):
+		return ["archive", "7z"]
 	if n >= 128 and head[0] == 0x0A and head[2] == 1 and head[1] in [0, 2, 3, 4, 5]:
 		return ["image", "pcx"]
 	if n >= 12 and _ascii(head, 0, 4) == "FORM":

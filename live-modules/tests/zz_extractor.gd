@@ -489,6 +489,22 @@ func _go() -> void:
 	# Godot .tpsheet atlases: the texture named after the picture gives its sprites.
 	var tps: Array = ex.call("atlas_sprites", '{"textures": [{"image": "sheet.png", "sprites": [{"filename": "a.png", "region": {"x": 1, "y": 2, "w": 3, "h": 4}, "rotated": true}]}, {"image": "other.png", "sprites": [{"filename": "b.png", "region": {"x": 0, "y": 0, "w": 1, "h": 1}}]}]}', "sheet.png") if ex else []
 	_check("tpsheet sprites come from the picture's texture", tps.size() == 1 and tps[0]["name"] == "a.png" and tps[0]["rect"] == Rect2i(1, 2, 3, 4) and tps[0]["rotated"] == true, tps)
+	# 7z: LZMA1 and LZMA2 streams, and a 7z archive with two files.
+	var sevz_data := "abcabcabc".repeat(30).to_utf8_buffer()
+	var lz1 := "5d0000800000309888ad3cc87d1efffffdac1000".hex_decode()
+	var lz1_out: PackedByteArray = ex.call("lzma_unpack", lz1.slice(5), sevz_data.size(), lz1.slice(0, 5)) if ex else PackedByteArray()
+	_check("LZMA1 unpacks", lz1_out == sevz_data, lz1_out.size())
+	var sz_archive := "377abcaf271c00040000000011000000000000003b0000000000000000000000e0010d00095d00309888ad3cc3898000000104060001091100070b010001212101180c810e00080d0209640000050211190061002e00740078007400000062002e0074007800740000000000".hex_decode()
+	_write(_home + "/extract/in/archive.7z", sz_archive)
+	r = await _r({"cmd": "extract_do", "act": "open", "source": "archive.7z"})
+	for i in 120:
+		if ex._job == "" and ex.entries().size() > 0: break
+		await _frames(2)
+	var sz_a := _entry("a.txt")
+	var sz_b := _entry("b.txt")
+	_check("7z lists both files with their sizes", not sz_a.is_empty() and not sz_b.is_empty() and sz_a["size"] == 100 and sz_b["size"] == 170, ex.entries().map(func(e): return [e["n"], e["size"]]))
+	_check("7z files read back (LZMA2)", not sz_a.is_empty() and not sz_b.is_empty() and ex.bytes(sz_a) == sevz_data.slice(0, 100) and ex.bytes(sz_b) == sevz_data.slice(100), ex._open_problems)
+
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")
 	var hash_text := '{"frames": {"coin.png": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}, "rotated": false}, "gem.png": {"frame": {"x": 16, "y": 4, "w": 8, "h": 12}, "rotated": true}}, "meta": {}}'
