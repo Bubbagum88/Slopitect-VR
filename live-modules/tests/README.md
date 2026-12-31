@@ -23,6 +23,7 @@ The modules each test loads, in order (the order matters: some load lib last on 
 | `zz_controls.gd` | `controls lib landscape zz_controls` |
 | `zz_doors.gd` | `lib save projects tools doors zz_doors` |
 | `zz_gaps.gd` | `lib controls vrui tools inspect shapes physics grab multi doors textures joints save projects prefabs zz_gaps` (FRESH=1 after an APK change: it checks objects.gd) |
+| `zz_gloamdeep.gd` | `lib controls vrui audio gloamdeep zz_gloamdeep` (PICTURE=1 SHOTS=folder saves the screen's view and map) |
 | `zz_grab.gd` | `lib tools grab zz_grab` |
 | `zz_hands.gd` | `hands lib controls zz_hands` |
 | `zz_holdout.gd` | `lib controls vrui save projects audio holdout zz_holdout` |
@@ -61,7 +62,7 @@ The modules each test loads, in order (the order matters: some load lib last on 
 | `zz_tools.gd` | `lib controls vrui save projects tools zz_tools` |
 | `zz_vrui.gd` | `controls vrui lib zz_vrui` |
 | `zz_vrui_feel.gd` | `controls vrui audio lib zz_vrui_feel` (Home sections, press on release, window motion, sounds, previews; PICTURE=1 also draws the preview) |
-| `zz_ui_hookups.gd` | `lib controls vrui audio save projects tools inspect shapes physics grab multi doors textures joints prefabs paths landscape jelly hands avatar holster tts vtt chat terminal keyboard textEdit settings pause worlds library net=net_stub assets extractor holdout stackwild soular beatsaber beatsaber_path perf edit memory aimsg agent_settings agent_tuning greet jump fall_respawn player_column tool_front sweet_potato zz_ui_hookups` (every module loaded: each Home tile opens its window and closes it again, hand buttons, every Settings part; works with any set of modules) |
+| `zz_ui_hookups.gd` | `lib controls vrui audio save projects tools inspect shapes physics grab multi doors textures joints prefabs paths landscape jelly hands avatar holster tts vtt chat terminal keyboard textEdit settings pause worlds library net=net_stub assets extractor holdout stackwild soular gloamdeep beatsaber beatsaber_path perf edit memory aimsg agent_settings agent_tuning greet jump fall_respawn player_column tool_front sweet_potato zz_ui_hookups` (every module loaded: each Home tile opens its window and closes it again, hand buttons, every Settings part; works with any set of modules) |
 | `zz_ui_features.gd` | `lib controls vrui audio save projects tools settings worlds keyboard pause zz_ui_features` (Home search, Recent row, dragging tiles, a window's Size and Opacity, the hand menu's Open now list) |
 | `zz_undo.gd` | `lib controls vrui tools inspect shapes physics grab multi doors textures prefabs zz_undo` |
 | `zz_voice.gd` | `controls vrui tts vtt lib pause zz_voice` |

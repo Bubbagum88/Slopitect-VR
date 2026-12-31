@@ -33,7 +33,10 @@ extends SlopitectModule
 # replaces, kept them). controls_status shows both sticks live, and the log
 # says when you start and stop walking and how far you went. A game can
 # make you walk faster for a while (a sprint) with speed_boost(times), 1
-# to MAX_BOOST, and puts it back with speed_boost(1.0).
+# to MAX_BOOST, and puts it back with speed_boost(1.0). A game that uses the
+# sticks for its own moves (a grid crawler's steps) stops walking and
+# turning with hold_moving(itself, true) and lets go with
+# hold_moving(itself, false); a holder that unloads lets go by itself.
 #
 # Two things never go through here, so no module can take them away: X on
 # the left controller always stops the agent (the agent module's), and the
@@ -75,6 +78,7 @@ var move := MOVE_DEFAULTS.duplicate()  # the move settings
 var _origin: XROrigin3D  # what walking and turning move (null: they're off)
 var _snapped := false
 var _boost := 1.0  # speed_boost(): a game's sprint
+var _holders: Array = []  # hold_moving(): nodes that have stopped walking and turning
 var _walk_from = null  # where a walk started (Vector3), null when standing
 var _walk_stick := Vector2.ZERO  # the biggest push of this walk, for the log
 var _lib: SlopitectModule
@@ -136,6 +140,22 @@ func stick(stick_name: String) -> Vector2:
 # Walking faster for a while, such as a game's sprint: times 1 to MAX_BOOST.
 func speed_boost(times: float) -> void:
 	_boost = clampf(times, 1.0, MAX_BOOST)
+
+
+# Stops (on) or allows again (off) walking and turning with the sticks, for
+# a game that reads them itself; stick() still reads them. Walking stays off
+# while any holder holds; a holder that leaves the tree lets go.
+func hold_moving(holder: Node, on: bool) -> void:
+	_holders = _holders.filter(func(h): return is_instance_valid(h) and h.is_inside_tree() and h != holder)
+	if on and holder != null:
+		_holders.append(holder)
+
+
+func moving_held() -> bool:
+	for h in _holders:
+		if is_instance_valid(h) and h.is_inside_tree():
+			return true
+	return false
 
 
 # How far a grip or trigger is pressed (0 to 1), or 1 when a finger rests on
@@ -236,7 +256,7 @@ func _order(module: Node) -> int:
 
 # Every frame, after the headset has moved the camera, so a walk is smooth.
 func _process(delta: float) -> void:
-	if _origin == null:
+	if _origin == null or (not _holders.is_empty() and moving_held()):
 		return
 	var camera: Node3D = ctx["camera"]
 	var deadzone := float(move["deadzone"])
