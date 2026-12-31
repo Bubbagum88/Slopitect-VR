@@ -667,6 +667,8 @@ func _open_archive(state: Dictionary, entry: Dictionary, depth: int) -> void:
 			_list_tar(state, real, prefix, depth)
 		"pck":
 			_list_pck(state, real, prefix, depth)
+		"unity":
+			_list_unity(state, real, prefix, depth)
 		"gz":
 			var packed := FileAccess.get_file_as_bytes(real)
 			var unpacked := packed.decompress_dynamic(MAX_GZIP_BYTES, FileAccess.COMPRESSION_GZIP)
@@ -705,6 +707,167 @@ func _tmp_file(state: Dictionary, data: PackedByteArray) -> String:
 	file.store_buffer(data)
 	file.close()
 	return path
+
+
+# A Unity AssetBundle (UnityFS, format 6 and up): its blocks are read and
+# joined, and each file in it (a serialized file, or a .resS / .resource
+# data file) is listed and copied out as it is. Blocks are plain or LZ4 (the
+# format's LZ4 and LZ4HC are the same to read). The serialized files are not
+# decoded: their objects (textures, sounds, meshes) need Unity's type data,
+# which isn't read yet. LZMA blocks are listed as a problem, not read.
+const UNITY_MAX_BYTES := 256 * 1024 * 1024
+
+
+func _list_unity(state: Dictionary, path: String, prefix: String, depth: int) -> void:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null or file.get_length() < 64:
+		return
+	var total := file.get_length()
+	file.seek(8)
+	var version := _be(file.get_buffer(4), 0, 4)
+	_cstring(file)  # Unity version
+	_cstring(file)  # Unity revision
+	var size := _be(file.get_buffer(8), 0, 8)
+	var info_size := _be(file.get_buffer(4), 0, 4)
+	var info_raw_size := _be(file.get_buffer(4), 0, 4)
+	var flags := _be(file.get_buffer(4), 0, 4)
+	var header_end := file.get_position()
+	var info_at_end := (flags & 0x80) != 0
+	if version >= 7 and not info_at_end:
+		header_end = (header_end + 15) & ~15
+	if size != total or info_size <= 0 or info_size > total or info_raw_size <= 0:
+		state["problems"].append("%s is an AssetBundle this can't read" % prefix.trim_suffix("!/"))
+		return
+	file.seek(total - info_size if info_at_end else header_end)
+	var info := file.get_buffer(info_size)
+	if (flags & 0x3F) == 1:
+		state["problems"].append("%s uses LZMA, not read yet" % prefix.trim_suffix("!/"))
+		return
+	if (flags & 0x3F) >= 2:
+		info = lz4_block(info, info_raw_size)
+	if info.is_empty():
+		state["problems"].append("%s has broken block info" % prefix.trim_suffix("!/"))
+		return
+	var data_at := header_end + info_size if not info_at_end else header_end
+	if version >= 7 and not info_at_end:
+		data_at = (data_at + 15) & ~15
+	var p := 16
+	var blocks := _be(info.slice(p, p + 4), 0, 4)
+	p += 4
+	var block_list := []
+	for i in blocks:
+		if p + 10 > info.size():
+			return
+		block_list.append([_be(info.slice(p, p + 4), 0, 4), _be(info.slice(p + 4, p + 8), 0, 4), _be(info.slice(p + 8, p + 10), 0, 2)])
+		p += 10
+	var stream := PackedByteArray()
+	file.seek(data_at)
+	for b in block_list:
+		if _cancel:
+			return
+		var raw := file.get_buffer(b[1])
+		var kind: int = b[2] & 0x3F
+		if kind == 1:
+			state["problems"].append("%s has LZMA blocks, not read yet" % prefix.trim_suffix("!/"))
+			return
+		if kind >= 2:
+			raw = lz4_block(raw, b[0])
+		if raw.size() != b[0] or stream.size() + raw.size() > UNITY_MAX_BYTES:
+			state["problems"].append("%s has a block that doesn't read" % prefix.trim_suffix("!/"))
+			return
+		stream.append_array(raw)
+	var nodes := _be(info.slice(p, p + 4), 0, 4)
+	p += 4
+	for i in nodes:
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			break
+		if p + 20 > info.size():
+			break
+		var at := _be(info.slice(p, p + 8), 0, 8)
+		var n_size := _be(info.slice(p + 8, p + 16), 0, 8)
+		p += 20
+		var end := p
+		while end < info.size() and info[end] != 0:
+			end += 1
+		var name := info.slice(p, end).get_string_from_utf8()
+		p = end + 1
+		if at < 0 or n_size < 0 or at + n_size > stream.size():
+			state["problems"].append("%s%s is out of range" % [prefix, name])
+			continue
+		var bytes := stream.slice(at, at + n_size)
+		var sniffed := _sniff(bytes.slice(0, 512), name.get_extension().to_lower())
+		_add_entry(state, {"n": prefix + name, "size": n_size, "kind": sniffed[0], "ext": sniffed[1], "how": "file", "path": _tmp_file(state, bytes), "inner": "", "off": 0, "len": n_size}, depth)
+
+
+# LZ4 block format (the public spec): literals, then matches copied from the
+# output. Returns the decoded bytes, or an empty array when the input is bad.
+func lz4_block(src: PackedByteArray, out_size: int) -> PackedByteArray:
+	var out := PackedByteArray()
+	out.resize(out_size)
+	var i := 0
+	var o := 0
+	var n := src.size()
+	while i < n:
+		var token := src[i]
+		i += 1
+		var lit := token >> 4
+		if lit == 15:
+			while true:
+				if i >= n:
+					return PackedByteArray()
+				var extra := src[i]
+				i += 1
+				lit += extra
+				if extra != 255:
+					break
+		if i + lit > n or o + lit > out_size:
+			return PackedByteArray()
+		for k in lit:
+			out[o + k] = src[i + k]
+		o += lit
+		i += lit
+		if i >= n:
+			break
+		if i + 2 > n:
+			return PackedByteArray()
+		var offset := src[i] | (src[i + 1] << 8)
+		i += 2
+		if offset == 0 or offset > o:
+			return PackedByteArray()
+		var mlen := (token & 0xF) + 4
+		if (token & 0xF) == 15:
+			while true:
+				if i >= n:
+					return PackedByteArray()
+				var extra := src[i]
+				i += 1
+				mlen += extra
+				if extra != 255:
+					break
+		if o + mlen > out_size:
+			return PackedByteArray()
+		for k in mlen:
+			out[o] = out[o - offset]
+			o += 1
+	return out if o == out_size else PackedByteArray()
+
+
+# A big-endian number of n bytes from data at from.
+func _be(data: PackedByteArray, from: int, n: int) -> int:
+	var v := 0
+	for k in n:
+		v = (v << 8) | data[from + k]
+	return v
+
+
+func _cstring(file: FileAccess) -> String:
+	var bytes := PackedByteArray()
+	while file.get_position() < file.get_length():
+		var b := file.get_8()
+		if b == 0:
+			break
+		bytes.append(b)
+	return bytes.get_string_from_utf8()
 
 
 # A Godot .pck pack (format 2, the layout Godot 4 writes): a header with the
@@ -880,6 +1043,8 @@ func _sniff(head: PackedByteArray, ext: String) -> Array:
 		return ["image", "ktx"]
 	if n >= 4 and _ascii(head, 0, 4) == "GDPC":
 		return ["archive", "pck"]
+	if n >= 8 and _ascii(head, 0, 7) == "UnityFS" and head[7] == 0:
+		return ["archive", "unity"]
 	if n >= 16 and head.slice(0, 4) == PackedByteArray(ASTC_MAGIC):
 		return ["image", "astc"]
 	if n >= 16 and _ascii(head, 0, 4) == "PKM ":

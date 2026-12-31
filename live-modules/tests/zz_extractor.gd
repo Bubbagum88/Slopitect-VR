@@ -136,6 +136,52 @@ func _ktx2(vk: int, w: int, h: int, level: PackedByteArray, scheme: int, uncompr
 	return out
 
 
+# Big-endian bytes of v, n long (for Unity bundles).
+func _be_bytes(v: int, n: int) -> PackedByteArray:
+	var out := PackedByteArray()
+	for k in n:
+		out.insert(0, (v >> (8 * k)) & 0xFF)
+	return out
+
+
+# A UnityFS bundle (format 6) with one file in one block; LZ4 literal-only when lz4.
+func _unity_bundle(content: PackedByteArray, lz4: bool) -> PackedByteArray:
+	var block := content
+	var block_flags := 0
+	if lz4:
+		block = _lz4_literals(content)
+		block_flags = 2
+	var info := PackedByteArray(); info.resize(16)
+	info.append_array(_be_bytes(1, 4))
+	info.append_array(_be_bytes(content.size(), 4)); info.append_array(_be_bytes(block.size(), 4)); info.append_array(_be_bytes(block_flags, 2))
+	info.append_array(_be_bytes(1, 4))
+	info.append_array(_be_bytes(0, 8)); info.append_array(_be_bytes(content.size(), 8)); info.append_array(_be_bytes(4, 4))
+	info.append_array("tile.png".to_utf8_buffer()); info.append(0)
+	var head := "UnityFS".to_ascii_buffer() + PackedByteArray([0])
+	head.append_array(_be_bytes(6, 4))
+	head.append_array("5.6.0".to_ascii_buffer()); head.append(0); head.append_array("rev".to_ascii_buffer()); head.append(0)
+	var total := head.size() + 8 + 12 + info.size() + block.size()
+	head.append_array(_be_bytes(total, 8))
+	head.append_array(_be_bytes(info.size(), 4)); head.append_array(_be_bytes(info.size(), 4)); head.append_array(_be_bytes(0, 4))
+	return head + info + block
+
+
+# LZ4 block of literals only: a token, the length (15 and more in 255s), the bytes.
+func _lz4_literals(data: PackedByteArray) -> PackedByteArray:
+	var out := PackedByteArray()
+	var n := data.size()
+	if n < 15:
+		out.append(n << 4)
+	else:
+		out.append(0xF0)
+		var rest := n - 15
+		while rest >= 255:
+			out.append(255); rest -= 255
+		out.append(rest)
+	out.append_array(data)
+	return out
+
+
 func _names() -> Array:
 	return ctx["modules"].module("extractor").entries().map(func(e): return e["n"])
 
@@ -389,6 +435,21 @@ func _go() -> void:
 	var tile := _entry("tile.png")
 	_check("a Godot pack lists its pictures", not tile.is_empty() and tile["kind"] == "image", ex.entries().map(func(e): return e["n"]))
 	_check("a Godot pack's picture reads back", not tile.is_empty() and ex.bytes(tile) == pck_png)
+
+	# Unity AssetBundles: plain and LZ4 blocks, and LZ4's matches.
+	var ub_png := _png(Color.BLUE)
+	_write(_home + "/extract/in/bundle.unity3d", _unity_bundle(ub_png, false))
+	_write(_home + "/extract/in/packed.unity3d", _unity_bundle(ub_png, true))
+	var lz4_ok: PackedByteArray = ex.call("lz4_block", PackedByteArray([0x22, 97, 98, 2, 0, 0x10, 122]), 9) if ex else PackedByteArray()
+	_check("LZ4 literals and a match", lz4_ok == "abababab".to_utf8_buffer() + "z".to_utf8_buffer(), lz4_ok)
+	_check("LZ4 refuses a bad offset", ex and (ex.call("lz4_block", PackedByteArray([0x12, 97, 5, 0]), 6) as PackedByteArray).is_empty())
+	for bundle_name in ["bundle.unity3d", "packed.unity3d"]:
+		r = await _r({"cmd": "extract_do", "act": "open", "source": bundle_name})
+		for i in 120:
+			if ex._job == "" and ex.entries().size() > 0: break
+			await _frames(2)
+		var found := _entry("tile.png")
+		_check("a Unity bundle's file reads back (%s)" % bundle_name, not found.is_empty() and ex.bytes(found) == ub_png, [ex.entries().map(func(e): return e["n"]), ex._open_problems])
 
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")
