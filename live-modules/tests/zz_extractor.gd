@@ -451,6 +451,41 @@ func _go() -> void:
 		var found := _entry("tile.png")
 		_check("a Unity bundle's file reads back (%s)" % bundle_name, not found.is_empty() and ex.bytes(found) == ub_png, [ex.entries().map(func(e): return e["n"]), ex._open_problems])
 
+	# Older formats: a PCX and an ILBM picture, a VAG sound, and the rest recognised.
+	var pcx := PackedByteArray([0x0A, 5, 1, 8, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0, 0])
+	pcx.resize(128)
+	pcx[65] = 1; pcx[66] = 4; pcx[67] = 0
+	pcx.append_array(PackedByteArray([0xC3, 1, 2, 0xC4, 3]))
+	var pal := PackedByteArray(); pal.resize(769); pal[0] = 0x0C
+	pal[4] = 255; pal[8] = 255; pal[12] = 255  # index 1 red, 2 green, 3 blue (after the 0x0C byte)
+	pcx.append_array(pal)
+	var pcx_img: Image = ex.call("pcx_image", pcx) if ex else null
+	_check("PCX decodes with its palette", pcx_img != null and pcx_img.get_size() == Vector2i(4, 2) and pcx_img.get_pixel(0, 0).is_equal_approx(Color.RED) and pcx_img.get_pixel(3, 0).is_equal_approx(Color.GREEN) and pcx_img.get_pixel(0, 1).is_equal_approx(Color.BLUE), pcx_img)
+	var ilbm := "FORM".to_ascii_buffer() + _be_bytes(0, 4)
+	ilbm[7] = 0; ilbm[6] = 0
+	var ilbm_body := "ILBM".to_ascii_buffer()
+	ilbm_body.append_array("BMHD".to_ascii_buffer()); ilbm_body.append_array(_be_bytes(20, 4))
+	var bmhd := PackedByteArray(); bmhd.resize(20)
+	bmhd[0] = 0; bmhd[1] = 8; bmhd[2] = 0; bmhd[3] = 8; bmhd[8] = 1; bmhd[10] = 0
+	ilbm_body.append_array(bmhd)
+	ilbm_body.append_array("CMAP".to_ascii_buffer()); ilbm_body.append_array(_be_bytes(6, 4))
+	ilbm_body.append_array(PackedByteArray([0, 255, 0, 255, 0, 0]))
+	ilbm_body.append_array("BODY".to_ascii_buffer()); ilbm_body.append_array(_be_bytes(16, 4))
+	for row in 8:
+		ilbm_body.append_array(PackedByteArray([0xF0, 0x00]))
+	ilbm = "FORM".to_ascii_buffer() + _be_bytes(ilbm_body.size(), 4) + ilbm_body
+	var ilbm_img: Image = ex.call("ilbm_image", ilbm) if ex else null
+	_check("ILBM decodes its planes with CMAP", ilbm_img != null and ilbm_img.get_size() == Vector2i(8, 8) and ilbm_img.get_pixel(0, 0).is_equal_approx(Color.RED) and ilbm_img.get_pixel(5, 0).is_equal_approx(Color.GREEN), ilbm_img)
+	var vag := "VAGp".to_ascii_buffer() + _be_bytes(3, 4) + _be_bytes(0, 4) + _be_bytes(16, 4) + _be_bytes(22050, 4)
+	vag.resize(48)
+	var vblock := PackedByteArray(); vblock.resize(16)
+	vblock[0] = 0; vblock[1] = 7; vblock[2] = 1
+	vag.append_array(vblock)
+	var vstream = ex.call("vag_stream", vag) if ex else null
+	_check("VAG decodes to 16-bit PCM at its rate", vstream != null and vstream.mix_rate == 22050 and vstream.data.decode_s16(0) == 4096 and vstream.data.size() == 56, vstream)
+	var sniff_ok: bool = ex != null and ex._sniff("fLaC".to_ascii_buffer() + PackedByteArray([0, 0, 0, 0]), "flac") == ["other", "flac"] and ex._sniff("MSCF".to_ascii_buffer() + PackedByteArray([0, 0, 0, 0]), "cab") == ["other", "cab"] and ex._sniff("IDP3".to_ascii_buffer() + PackedByteArray([0, 0, 0, 0]), "md3") == ["model", "md3"] and ex._sniff(pcx.slice(0, 128), "pcx") == ["image", "pcx"]
+	_check("older formats are recognised by their magic", sniff_ok, ex._sniff(pcx.slice(0, 128), "pcx") if ex else null)
+
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")
 	var hash_text := '{"frames": {"coin.png": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}, "rotated": false}, "gem.png": {"frame": {"x": 16, "y": 4, "w": 8, "h": 12}, "rotated": true}}, "meta": {}}'

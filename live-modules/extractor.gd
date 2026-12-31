@@ -46,7 +46,8 @@ const PAGES := ["Sources", "Files"]
 const KINDS := ["image", "sound", "model", "text", "archive", "other"]
 const KIND_LABELS := {"": "All", "image": "Pictures", "sound": "Sounds", "model": "Models", "text": "Text", "archive": "Archives", "other": "Other"}
 const EXT_KIND := {
-	"png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "bmp": "image", "tga": "image", "dds": "image", "ktx": "image", "ktx2": "image", "astc": "image", "pkm": "image", "pvr": "image",
+	"png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "bmp": "image", "tga": "image", "dds": "image", "ktx": "image", "ktx2": "image", "astc": "image", "pkm": "image", "pvr": "image", "pcx": "image", "vag": "sound",
+	"md2": "model", "md3": "model", "3ds": "model", "dae": "model", "ply": "model", "stl": "model", "flac": "other", "cab": "other",
 	"ogg": "sound", "wav": "sound", "mp3": "sound",
 	"glb": "model", "gltf": "model", "fbx": "model", "obj": "model", "mtl": "model",
 	"txt": "text", "json": "text", "xml": "text", "csv": "text", "ini": "text", "cfg": "text", "md": "text", "yaml": "text", "yml": "text", "lua": "text", "html": "text", "properties": "text",
@@ -870,6 +871,174 @@ func _cstring(file: FileAccess) -> String:
 	return bytes.get_string_from_utf8()
 
 
+# --- Older formats: PCX, IFF/ILBM pictures and Sony VAG sounds ----------------------------
+
+# A PCX picture (ZSoft spec): RLE scan lines, 8-bit with a palette at the end,
+# or 24-bit as three 8-bit planes. Other depths: null.
+func pcx_image(data: PackedByteArray) -> Image:
+	if data.size() < 128 or data[0] != 0x0A or data[2] != 1:
+		return null
+	var w := (data[8] | (data[9] << 8)) - (data[4] | (data[5] << 8)) + 1
+	var h := (data[10] | (data[11] << 8)) - (data[6] | (data[7] << 8)) + 1
+	var planes := data[65]
+	var bpl := data[66] | (data[67] << 8)
+	if data[3] != 8 or w <= 0 or h <= 0 or w > 16384 or h > 16384 or (planes != 1 and planes != 3) or bpl < w:
+		return null
+	var rows := bpl * planes
+	var total := rows * h
+	var raw := PackedByteArray()
+	raw.resize(total)
+	var p := 128
+	var o := 0
+	while o < total:
+		if p >= data.size():
+			return null
+		var b := data[p]
+		p += 1
+		var run := 1
+		var value := b
+		if (b & 0xC0) == 0xC0:
+			run = b & 0x3F
+			if p >= data.size():
+				return null
+			value = data[p]
+			p += 1
+		for k in run:
+			if o >= total:
+				break
+			raw[o] = value
+			o += 1
+	var palette := PackedByteArray()
+	if planes == 1:
+		if data.size() < 769 or data[data.size() - 769] != 0x0C:
+			return null
+		palette = data.slice(data.size() - 768)
+	var image := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	for y in h:
+		for x in w:
+			var color := Color.BLACK
+			if planes == 1:
+				var idx := raw[y * rows + x] * 3
+				color = Color8(palette[idx], palette[idx + 1], palette[idx + 2])
+			else:
+				color = Color8(raw[y * rows + x], raw[y * rows + bpl + x], raw[y * rows + 2 * bpl + x])
+			image.set_pixel(x, y, color)
+	return image
+
+
+# An IFF ILBM picture (Amiga): bit planes per row, uncompressed or ByteRun1,
+# colours from CMAP. Up to 8 planes.
+func ilbm_image(data: PackedByteArray) -> Image:
+	if data.size() < 12 or _ascii(data, 0, 4) != "FORM" or _ascii(data, 8, 4) != "ILBM":
+		return null
+	var w := 0
+	var h := 0
+	var planes := 0
+	var comp := 0
+	var palette := PackedByteArray()
+	var body := PackedByteArray()
+	var p := 12
+	while p + 8 <= data.size():
+		var id := _ascii(data, p, 4)
+		var len := _be(data, p + 4, 4)
+		var start := p + 8
+		var end := start + len
+		if end > data.size():
+			break
+		if id == "BMHD" and len >= 11:
+			w = _be(data, start, 2)
+			h = _be(data, start + 2, 2)
+			planes = data[start + 8]
+			comp = data[start + 10]
+		elif id == "CMAP":
+			palette = data.slice(start, end)
+		elif id == "BODY":
+			body = data.slice(start, end)
+		p = end + (len & 1)
+	if w <= 0 or h <= 0 or w > 16384 or h > 16384 or planes < 1 or planes > 8 or body.is_empty():
+		return null
+	var row_bytes := ((w + 15) / 16) * 2
+	var total := row_bytes * planes * h
+	var raw := PackedByteArray()
+	if comp == 0:
+		if body.size() < total:
+			return null
+		raw = body.slice(0, total)
+	elif comp == 1:
+		var i := 0
+		while raw.size() < total and i < body.size():
+			var n := body[i]
+			if n > 127:
+				n -= 256
+			i += 1
+			if n >= 0:
+				for k in n + 1:
+					if i < body.size() and raw.size() < total:
+						raw.append(body[i])
+						i += 1
+			elif n != -128 and i < body.size():
+				for k in 1 - n:
+					if raw.size() < total:
+						raw.append(body[i])
+				i += 1
+		if raw.size() < total:
+			return null
+	else:
+		return null
+	var image := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	for y in h:
+		for x in w:
+			var idx := 0
+			for plane in planes:
+				var byte := raw[y * row_bytes * planes + plane * row_bytes + x / 8]
+				idx |= ((byte >> (7 - x % 8)) & 1) << plane
+			var color := Color8(idx * 255 / maxi((1 << planes) - 1, 1), idx * 255 / maxi((1 << planes) - 1, 1), idx * 255 / maxi((1 << planes) - 1, 1))
+			if palette.size() >= idx * 3 + 3:
+				color = Color8(palette[idx * 3], palette[idx * 3 + 1], palette[idx * 3 + 2])
+			image.set_pixel(x, y, color)
+	return image
+
+
+# A Sony VAG sound (PlayStation ADPCM): 48-byte header (sample rate big-endian
+# at 16), then 16-byte blocks of 14 samples, each with its own predictor and
+# shift. As a 16-bit stereo-free AudioStreamWAV.
+const VAG_PREDICT := [[0, 0], [60, 0], [115, -52], [98, -55], [122, -60]]
+
+
+func vag_stream(data: PackedByteArray) -> AudioStreamWAV:
+	if data.size() < 48 or _ascii(data, 0, 4) != "VAGp":
+		return null
+	var size := mini(_be(data, 12, 4), data.size() - 48)
+	var rate := _be(data, 16, 4)
+	var pcm := PackedByteArray()
+	var s1 := 0
+	var s2 := 0
+	var b := 48
+	while b + 16 <= 48 + size:
+		var shift := data[b] & 0xF
+		var predict := mini((data[b] >> 4) & 0xF, 4)
+		var f0: int = VAG_PREDICT[predict][0]
+		var f1: int = VAG_PREDICT[predict][1]
+		for i in 14:
+			var byte := data[b + 2 + i]
+			for nib in [byte & 0xF, byte >> 4]:
+				var raw: int = nib - 16 if nib >= 8 else nib
+				var scaled: int = raw << (12 - shift) if shift <= 12 else raw >> (shift - 12)
+				var sample := clampi(scaled + ((s1 * f0 + s2 * f1) >> 6), -32768, 32767)
+				pcm.append_array(PackedByteArray([sample & 0xFF, (sample >> 8) & 0xFF]))
+				s2 = s1
+				s1 = sample
+		if data[b + 1] == 7:
+			break
+		b += 16
+	var stream := AudioStreamWAV.new()
+	stream.format = AudioStreamWAV.FORMAT_16_BITS
+	stream.mix_rate = maxi(rate, 1)
+	stream.stereo = false
+	stream.data = pcm
+	return stream
+
+
 # A Godot .pck pack (format 2, the layout Godot 4 writes): a header with the
 # base of its file data and its directory, then each file's path, offset
 # (from the base), size and flags. Encrypted files are listed but not read.
@@ -1043,6 +1212,30 @@ func _sniff(head: PackedByteArray, ext: String) -> Array:
 		return ["image", "ktx"]
 	if n >= 4 and _ascii(head, 0, 4) == "GDPC":
 		return ["archive", "pck"]
+	if n >= 128 and head[0] == 0x0A and head[2] == 1 and head[1] in [0, 2, 3, 4, 5]:
+		return ["image", "pcx"]
+	if n >= 12 and _ascii(head, 0, 4) == "FORM":
+		return ["image", "iff"] if _ascii(head, 8, 4) == "ILBM" else ["other", "aiff"]
+	if n >= 4 and _ascii(head, 0, 4) == "VAGp":
+		return ["sound", "vag"]
+	if n >= 4 and _ascii(head, 0, 4) == "fLaC":
+		return ["other", "flac"]
+	if n >= 17 and _ascii(head, 0, 17) == "Extended Module: ":
+		return ["other", "xm"]
+	if n >= 48 and _ascii(head, 44, 4) == "SCRM":
+		return ["other", "s3m"]
+	if n >= 4 and _ascii(head, 0, 4) == "MSCF":
+		return ["other", "cab"]
+	if n >= 4 and _ascii(head, 0, 4) == "IDP2":
+		return ["model", "md2"]
+	if n >= 4 and _ascii(head, 0, 4) == "IDP3":
+		return ["model", "md3"]
+	if n >= 4 and _ascii(head, 0, 4) == "ply\n":
+		return ["model", "ply"]
+	if n >= 2 and head[0] == 0x4D and head[1] == 0x4D:
+		return ["model", "3ds"]
+	if n >= 9 and head.get_string_from_utf8().contains("<COLLADA"):
+		return ["model", "dae"]
 	if n >= 8 and _ascii(head, 0, 7) == "UnityFS" and head[7] == 0:
 		return ["archive", "unity"]
 	if n >= 16 and head.slice(0, 4) == PackedByteArray(ASTC_MAGIC):
@@ -1340,6 +1533,10 @@ func _image(data: PackedByteArray, family: String) -> Image:
 		family = sniffed[1]  # its bytes say better than its name
 	if family in ["astc", "pkm", "pvr"]:
 		return container_image(data)
+	if family == "pcx":
+		return pcx_image(data)
+	if family == "iff":
+		return ilbm_image(data)
 	var image := Image.new()
 	var loaded := ERR_FILE_UNRECOGNIZED
 	match family:
@@ -1505,6 +1702,8 @@ func _stream(data: PackedByteArray, family: String) -> AudioStream:
 			var mp3 := AudioStreamMP3.new()
 			mp3.data = data
 			return mp3
+		"vag":
+			return vag_stream(data)
 	return null
 
 
