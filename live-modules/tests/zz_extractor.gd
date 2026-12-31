@@ -121,6 +121,21 @@ func _models() -> Dictionary:
 	return out
 
 
+# A KTX2 file with one level: header, level index, then the level's bytes.
+func _ktx2(vk: int, w: int, h: int, level: PackedByteArray, scheme: int, uncompressed := -1) -> PackedByteArray:
+	var out := PackedByteArray([0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A])
+	var head := PackedByteArray(); head.resize(68)
+	head.encode_u32(0, vk); head.encode_u32(4, 1); head.encode_u32(8, w); head.encode_u32(12, h)
+	head.encode_u32(16, 0); head.encode_u32(20, 0); head.encode_u32(24, 1); head.encode_u32(28, 1); head.encode_u32(32, scheme)
+	out.append_array(head.slice(0, 36))
+	var zeros := PackedByteArray(); zeros.resize(32); out.append_array(zeros)
+	var entry := PackedByteArray(); entry.resize(24)
+	entry.encode_u64(0, 104); entry.encode_u64(8, level.size()); entry.encode_u64(16, uncompressed if uncompressed >= 0 else level.size())
+	out.append_array(entry)
+	out.append_array(level)
+	return out
+
+
 func _names() -> Array:
 	return ctx["modules"].module("extractor").entries().map(func(e): return e["n"])
 
@@ -314,6 +329,21 @@ func _go() -> void:
 	var right := Image.new()
 	_check("plain sprite is 8 by 8", left.load(out_dir + "/left.png") == OK and left.get_size() == Vector2i(8, 8), out_dir)
 	_check("rotated sprite is turned upright, 8 by 4", right.load(out_dir + "/right.png") == OK and right.get_size() == Vector2i(8, 4), out_dir)
+
+	# KTX2: uncompressed, zstd, and BC1 (decoded to RGBA), and refusing other bytes.
+	var k_red := PackedByteArray([255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255])
+	var k_plain := _ktx2(37, 2, 2, k_red, 0)
+	var k_zstd := _ktx2(37, 2, 2, k_red.compress(FileAccess.COMPRESSION_ZSTD), 2, k_red.size())
+	var k1: Image = ex.call("ktx2_image", k_plain) if ex else null
+	var k2: Image = ex.call("ktx2_image", k_zstd) if ex else null
+	_check("ktx2 uncompressed reads", k1 != null and k1.get_size() == Vector2i(2, 2) and k1.get_pixel(1, 1).is_equal_approx(Color.RED), k1)
+	_check("ktx2 zstd reads", k2 != null and k2.get_size() == Vector2i(2, 2) and k2.get_pixel(0, 1).is_equal_approx(Color.RED), k2)
+	var bc1 := PackedByteArray()  # four 4x4 blocks, each pure red in BC1 (RGB565 0xF800, indices 0)
+	for b in 4:
+		bc1.append_array(PackedByteArray([0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0]))
+	var k3: Image = ex.call("ktx2_image", _ktx2(131, 8, 8, bc1, 0)) if ex else null
+	_check("ktx2 BC1 decodes to RGBA", k3 != null and not k3.is_compressed() and k3.get_size() == Vector2i(8, 8) and k3.get_pixel(4, 4).r > 0.9, k3)
+	_check("ktx2 refuses other bytes", ex and ex.call("ktx2_image", "not a texture".to_utf8_buffer()) == null and ex.call("ktx2_image", _ktx2(999, 2, 2, k_red, 0)) == null)
 
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")

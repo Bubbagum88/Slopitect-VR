@@ -1136,8 +1136,68 @@ func _image(data: PackedByteArray, family: String) -> Image:
 		"dds":
 			loaded = image.load_dds_from_buffer(data)
 		"ktx":
+			var ktx2 := ktx2_image(data)
+			if ktx2 != null:
+				return ktx2
 			loaded = image.load_ktx_from_buffer(data)
 	if loaded != OK or image.is_empty():
+		return null
+	if image.is_compressed() and image.decompress() != OK:
+		return null
+	return image
+
+
+# KTX2 (Khronos spec 2.0): the first mip level of a 2D texture, as an Image.
+# Reads uncompressed RGB/RGBA/RG/R, BC1, BC3 and BC7 (decoded to RGBA), with
+# no supercompression or zstd. null for anything else (BGRA, Basis, zlib,
+# cube maps, arrays, 3D). Mip levels after the first are not loaded yet.
+const KTX2_ID := [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+# vkFormat: [Image format, bytes per pixel (or per 4x4 block), block compressed]
+const KTX2_FORMATS := {
+	9: [Image.FORMAT_R8, 1, false], 16: [Image.FORMAT_RG8, 2, false],
+	23: [Image.FORMAT_RGB8, 3, false], 29: [Image.FORMAT_RGB8, 3, false],
+	37: [Image.FORMAT_RGBA8, 4, false], 43: [Image.FORMAT_RGBA8, 4, false],
+	131: [Image.FORMAT_DXT1, 8, true], 132: [Image.FORMAT_DXT1, 8, true],
+	137: [Image.FORMAT_DXT5, 16, true], 138: [Image.FORMAT_DXT5, 16, true],
+	145: [Image.FORMAT_BPTC_RGBA, 16, true], 146: [Image.FORMAT_BPTC_RGBA, 16, true],
+}
+const KTX2_ZSTD := 2
+
+
+func ktx2_image(data: PackedByteArray) -> Image:
+	if data.size() < 80 or data.slice(0, 12) != PackedByteArray(KTX2_ID):
+		return null
+	var vk := data.decode_u32(12)
+	var w := data.decode_u32(20)
+	var h := data.decode_u32(24)
+	var depth := data.decode_u32(28)
+	var layers := data.decode_u32(32)
+	var faces := data.decode_u32(36)
+	var scheme := data.decode_u32(44)
+	if not KTX2_FORMATS.has(vk) or w <= 0 or h <= 0 or w > 16384 or h > 16384:
+		return null
+	if depth > 1 or layers > 1 or faces != 1:
+		return null
+	var info: Array = KTX2_FORMATS[vk]
+	var offset := data.decode_u64(80)
+	var length := data.decode_u64(88)
+	var uncompressed := data.decode_u64(96)
+	if offset + length > data.size():
+		return null
+	var bytes := data.slice(offset, offset + length)
+	if scheme == KTX2_ZSTD:
+		bytes = bytes.decompress(uncompressed, FileAccess.COMPRESSION_ZSTD)
+	elif scheme != 0:
+		return null
+	var expected: int
+	if info[2]:
+		expected = ceili(w / 4.0) * ceili(h / 4.0) * info[1]
+	else:
+		expected = w * h * info[1]
+	if bytes.size() != expected:
+		return null
+	var image := Image.create_from_data(w, h, false, info[0], bytes)
+	if image == null or image.is_empty():
 		return null
 	if image.is_compressed() and image.decompress() != OK:
 		return null
