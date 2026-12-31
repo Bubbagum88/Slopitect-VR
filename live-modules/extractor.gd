@@ -46,7 +46,7 @@ const PAGES := ["Sources", "Files"]
 const KINDS := ["image", "sound", "model", "text", "archive", "other"]
 const KIND_LABELS := {"": "All", "image": "Pictures", "sound": "Sounds", "model": "Models", "text": "Text", "archive": "Archives", "other": "Other"}
 const EXT_KIND := {
-	"png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "bmp": "image", "tga": "image", "dds": "image", "ktx": "image", "ktx2": "image", "astc": "image", "pkm": "image", "pvr": "image", "pcx": "image", "vag": "sound",
+	"png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "bmp": "image", "tga": "image", "dds": "image", "ktx": "image", "ktx2": "image", "astc": "image", "pkm": "image", "pvr": "image", "pcx": "image", "vag": "sound", "tpsheet": "text",
 	"md2": "model", "md3": "model", "3ds": "model", "dae": "model", "ply": "model", "stl": "model", "flac": "other", "cab": "other",
 	"ogg": "sound", "wav": "sound", "mp3": "sound",
 	"glb": "model", "gltf": "model", "fbx": "model", "obj": "model", "mtl": "model",
@@ -392,9 +392,9 @@ func _find_atlas(index: int) -> Dictionary:
 	var stem: String = pic["n"].get_file().get_basename()
 	for i in _entries.size():
 		var e: Dictionary = _entries[i]
-		if e["ext"] != "json" or e["n"].get_base_dir() != folder or e["n"].get_file().get_basename() != stem:
+		if not e["ext"] in ["json", "tpsheet"] or e["n"].get_base_dir() != folder or e["n"].get_file().get_basename() != stem:
 			continue
-		var sprites := atlas_sprites(bytes(e).get_string_from_utf8())
+		var sprites := atlas_sprites(bytes(e).get_string_from_utf8(), pic["n"].get_file())
 		if not sprites.is_empty():
 			return {"atlas": i, "sprites": sprites}
 	return {}
@@ -1288,8 +1288,10 @@ func _ascii(data: PackedByteArray, from: int, count: int) -> String:
 # Sprites listed by a TexturePacker JSON atlas (hash or array layout), as
 # [{name, rect: Rect2i, rotated}]; [] when the text isn't one. The rect is the
 # frame in the picture. A rotated frame is stored turned 90 degrees.
-func atlas_sprites(text: String) -> Array:
+func atlas_sprites(text: String, picture := "") -> Array:
 	var data = JSON.parse_string(text)
+	if data is Dictionary and data.get("textures") is Array:
+		return _tpsheet_sprites(data, picture)
 	if not data is Dictionary or not data.has("frames"):
 		return []
 	var frames = data["frames"]
@@ -1311,6 +1313,29 @@ func atlas_sprites(text: String) -> Array:
 		if size.x <= 0 or size.y <= 0:
 			continue
 		sprites.append({"name": item[0], "rect": Rect2i(Vector2i(int(r["x"]), int(r["y"])), size), "rotated": bool(f.get("rotated", false))})
+	return sprites
+
+
+# Godot's .tpsheet (the TexturePacker plugin's layout): sprites listed under
+# each texture; the picture's own file name picks the texture. A rotated
+# sprite is stored turned 90 degrees, as in the JSON layout.
+func _tpsheet_sprites(data: Dictionary, picture: String) -> Array:
+	var sprites := []
+	for texture in data["textures"]:
+		if not texture is Dictionary or not texture.get("sprites") is Array:
+			continue
+		if not picture.is_empty() and str(texture.get("image", "")).get_file() != picture.get_file():
+			continue
+		for sprite in texture["sprites"]:
+			if not sprite is Dictionary or not sprite.get("region") is Dictionary:
+				continue
+			var r: Dictionary = sprite["region"]
+			if not (r.has("x") and r.has("y") and r.has("w") and r.has("h")):
+				continue
+			var size := Vector2i(int(r["w"]), int(r["h"]))
+			if size.x <= 0 or size.y <= 0:
+				continue
+			sprites.append({"name": str(sprite.get("filename", "")), "rect": Rect2i(Vector2i(int(r["x"]), int(r["y"])), size), "rotated": bool(sprite.get("rotated", false))})
 	return sprites
 
 

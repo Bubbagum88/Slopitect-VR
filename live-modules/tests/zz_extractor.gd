@@ -486,6 +486,9 @@ func _go() -> void:
 	var sniff_ok: bool = ex != null and ex._sniff("fLaC".to_ascii_buffer() + PackedByteArray([0, 0, 0, 0]), "flac") == ["other", "flac"] and ex._sniff("MSCF".to_ascii_buffer() + PackedByteArray([0, 0, 0, 0]), "cab") == ["other", "cab"] and ex._sniff("IDP3".to_ascii_buffer() + PackedByteArray([0, 0, 0, 0]), "md3") == ["model", "md3"] and ex._sniff(pcx.slice(0, 128), "pcx") == ["image", "pcx"]
 	_check("older formats are recognised by their magic", sniff_ok, ex._sniff(pcx.slice(0, 128), "pcx") if ex else null)
 
+	# Godot .tpsheet atlases: the texture named after the picture gives its sprites.
+	var tps: Array = ex.call("atlas_sprites", '{"textures": [{"image": "sheet.png", "sprites": [{"filename": "a.png", "region": {"x": 1, "y": 2, "w": 3, "h": 4}, "rotated": true}]}, {"image": "other.png", "sprites": [{"filename": "b.png", "region": {"x": 0, "y": 0, "w": 1, "h": 1}}]}]}', "sheet.png") if ex else []
+	_check("tpsheet sprites come from the picture's texture", tps.size() == 1 and tps[0]["name"] == "a.png" and tps[0]["rect"] == Rect2i(1, 2, 3, 4) and tps[0]["rotated"] == true, tps)
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")
 	var hash_text := '{"frames": {"coin.png": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}, "rotated": false}, "gem.png": {"frame": {"x": 16, "y": 4, "w": 8, "h": 12}, "rotated": true}}, "meta": {}}'
