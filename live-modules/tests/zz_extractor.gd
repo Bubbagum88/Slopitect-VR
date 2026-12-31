@@ -489,6 +489,17 @@ func _go() -> void:
 	# Godot .tpsheet atlases: the texture named after the picture gives its sprites.
 	var tps: Array = ex.call("atlas_sprites", '{"textures": [{"image": "sheet.png", "sprites": [{"filename": "a.png", "region": {"x": 1, "y": 2, "w": 3, "h": 4}, "rotated": true}]}, {"image": "other.png", "sprites": [{"filename": "b.png", "region": {"x": 0, "y": 0, "w": 1, "h": 1}}]}]}', "sheet.png") if ex else []
 	_check("tpsheet sprites come from the picture's texture", tps.size() == 1 and tps[0]["name"] == "a.png" and tps[0]["rect"] == Rect2i(1, 2, 3, 4) and tps[0]["rotated"] == true, tps)
+	# AIFF: 16-bit big-endian mono at 44100 Hz comes out as little-endian samples.
+	var aiff := "FORM".to_ascii_buffer() + _be_bytes(0, 4) + "AIFF".to_ascii_buffer()
+	var comm := PackedByteArray()
+	comm.append_array(_be_bytes(1, 2)); comm.append_array(_be_bytes(4, 4)); comm.append_array(_be_bytes(16, 2))
+	comm.append_array(PackedByteArray([0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]))
+	aiff.append_array("COMM".to_ascii_buffer()); aiff.append_array(_be_bytes(comm.size(), 4)); aiff.append_array(comm)
+	var ssnd := _be_bytes(0, 4) + _be_bytes(0, 4) + _be_bytes(1000, 2) + _be_bytes(-1000 & 0xFFFF, 2) + _be_bytes(0, 2) + _be_bytes(32767, 2)
+	aiff.append_array("SSND".to_ascii_buffer()); aiff.append_array(_be_bytes(ssnd.size(), 4)); aiff.append_array(ssnd)
+	var aiff_stream_out = ex.call("aiff_stream", aiff) if ex else null
+	_check("AIFF decodes to 16-bit PCM at its rate", aiff_stream_out != null and aiff_stream_out.mix_rate == 44100 and not aiff_stream_out.stereo and aiff_stream_out.data.decode_s16(0) == 1000 and aiff_stream_out.data.decode_s16(2) == -1000 and aiff_stream_out.data.decode_s16(6) == 32767, aiff_stream_out)
+
 	# 7z: LZMA1 and LZMA2 streams, and a 7z archive with two files.
 	var sevz_data := "abcabcabc".repeat(30).to_utf8_buffer()
 	var lz1 := "5d0000800000309888ad3cc87d1efffffdac1000".hex_decode()

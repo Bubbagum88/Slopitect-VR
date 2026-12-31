@@ -1649,6 +1649,60 @@ func lzma2_unpack(packed: PackedByteArray, out_size: int) -> PackedByteArray:
 	return Lzma.new().decode2(packed, out_size)
 
 
+# An AIFF sound (Apple, big-endian PCM): COMM gives channels, bit depth and the
+# rate (an 80-bit float), SSND the samples. 8, 16 and 24 bit; 16 and 24 are
+# turned into little-endian 16-bit for the stream (24 keeps its top 16 bits).
+func aiff_stream(data: PackedByteArray) -> AudioStreamWAV:
+	if data.size() < 12 or _ascii(data, 0, 4) != "FORM" or _ascii(data, 8, 4) != "AIFF":
+		return null
+	var channels := 0
+	var bits := 0
+	var rate := 0
+	var frames := 0
+	var samples := PackedByteArray()
+	var p := 12
+	while p + 8 <= data.size():
+		var id := _ascii(data, p, 4)
+		var len := _be(data, p + 4, 4)
+		var start := p + 8
+		var end := mini(start + len, data.size())
+		if id == "COMM" and len >= 18:
+			channels = _be(data, start, 2)
+			frames = _be(data, start + 2, 4)
+			bits = _be(data, start + 6, 2)
+			var e := ((data[start + 8] & 0x7F) << 8) | data[start + 9]
+			var m := (_be(data, start + 10, 8) >> 11) & 0x1FFFFFFFFFFFFF  # logical shift: the top bit is set
+			rate = int(float(m) * pow(2.0, e - 16383 - 52))
+		elif id == "SSND" and len >= 8:
+			var at := start + 8 + _be(data, start, 4)
+			samples = data.slice(mini(at, end), end)
+		p = start + len + (len & 1)
+	if channels < 1 or channels > 2 or rate <= 0 or samples.is_empty():
+		return null
+	var stream := AudioStreamWAV.new()
+	stream.mix_rate = rate
+	stream.stereo = channels == 2
+	var pcm := PackedByteArray()
+	match bits:
+		8:
+			stream.format = AudioStreamWAV.FORMAT_8_BITS
+			pcm = samples
+		16:
+			stream.format = AudioStreamWAV.FORMAT_16_BITS
+			for i in range(0, samples.size() - 1, 2):
+				pcm.append(samples[i + 1])
+				pcm.append(samples[i])
+		24:
+			stream.format = AudioStreamWAV.FORMAT_16_BITS
+			for i in range(0, samples.size() - 2, 3):
+				pcm.append(samples[i + 2])
+				pcm.append(samples[i + 1])
+		_:
+			return null
+	stream.data = pcm
+	return stream
+
+
 # A Godot .pck pack (format 2, the layout Godot 4 writes): a header with the
 # base of its file data and its directory, then each file's path, offset
 # (from the base), size and flags. Encrypted files are listed but not read.
@@ -1827,7 +1881,7 @@ func _sniff(head: PackedByteArray, ext: String) -> Array:
 	if n >= 128 and head[0] == 0x0A and head[2] == 1 and head[1] in [0, 2, 3, 4, 5]:
 		return ["image", "pcx"]
 	if n >= 12 and _ascii(head, 0, 4) == "FORM":
-		return ["image", "iff"] if _ascii(head, 8, 4) == "ILBM" else ["other", "aiff"]
+		return ["image", "iff"] if _ascii(head, 8, 4) == "ILBM" else (["sound", "aiff"] if _ascii(head, 8, 4) == "AIFF" else ["other", "form"])
 	if n >= 4 and _ascii(head, 0, 4) == "VAGp":
 		return ["sound", "vag"]
 	if n >= 4 and _ascii(head, 0, 4) == "fLaC":
@@ -2341,6 +2395,8 @@ func _stream(data: PackedByteArray, family: String) -> AudioStream:
 			return mp3
 		"vag":
 			return vag_stream(data)
+		"aiff":
+			return aiff_stream(data)
 	return null
 
 
