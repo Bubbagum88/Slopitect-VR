@@ -46,7 +46,7 @@ const PAGES := ["Sources", "Files"]
 const KINDS := ["image", "sound", "model", "text", "archive", "other"]
 const KIND_LABELS := {"": "All", "image": "Pictures", "sound": "Sounds", "model": "Models", "text": "Text", "archive": "Archives", "other": "Other"}
 const EXT_KIND := {
-	"png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "bmp": "image", "tga": "image", "dds": "image", "ktx": "image", "ktx2": "image",
+	"png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "bmp": "image", "tga": "image", "dds": "image", "ktx": "image", "ktx2": "image", "astc": "image", "pkm": "image", "pvr": "image",
 	"ogg": "sound", "wav": "sound", "mp3": "sound",
 	"glb": "model", "gltf": "model", "fbx": "model", "obj": "model", "mtl": "model",
 	"txt": "text", "json": "text", "xml": "text", "csv": "text", "ini": "text", "cfg": "text", "md": "text", "yaml": "text", "yml": "text", "lua": "text", "html": "text", "properties": "text",
@@ -833,6 +833,12 @@ func _sniff(head: PackedByteArray, ext: String) -> Array:
 		return ["image", "dds"]
 	if n >= 4 and head[0] == 0xAB and _ascii(head, 1, 3) == "KTX":
 		return ["image", "ktx"]
+	if n >= 16 and head.slice(0, 4) == PackedByteArray(ASTC_MAGIC):
+		return ["image", "astc"]
+	if n >= 16 and _ascii(head, 0, 4) == "PKM ":
+		return ["image", "pkm"]
+	if n >= 52 and head.decode_u32(0) == PVR_MAGIC:
+		return ["image", "pvr"]
 	if n >= 4 and _ascii(head, 0, 4) == "OggS":
 		# Vorbis plays; another codec in Ogg (Opus) is listed as other
 		return ["sound", "ogg"] if head.slice(0, mini(n, 64)).get_string_from_ascii().contains("vorbis") else ["other", "ogg"]
@@ -1120,6 +1126,8 @@ func _image(data: PackedByteArray, family: String) -> Image:
 	var sniffed := _sniff(data.slice(0, 512), family)
 	if sniffed[0] == "image":
 		family = sniffed[1]  # its bytes say better than its name
+	if family in ["astc", "pkm", "pvr"]:
+		return container_image(data)
 	var image := Image.new()
 	var loaded := ERR_FILE_UNRECOGNIZED
 	match family:
@@ -1202,6 +1210,75 @@ func ktx2_image(data: PackedByteArray) -> Image:
 	if image.is_compressed() and image.decompress() != OK:
 		return null
 	return image
+
+
+# GPU texture containers: ASTC (4x4 and 8x8 blocks), PKM (ETC1 and ETC2, the
+# first level), and PVR v3 (ETC1, DXT1, DXT5 pixel formats; the first level,
+# taken as the largest). The blocks are decoded by the engine's own
+# decompressor. Other block sizes, PVRTC and other PVR pixel formats: null.
+const ASTC_MAGIC := [0x13, 0xAB, 0xA1, 0x5C]
+const PVR_MAGIC := 0x03525650
+const PKM_FORMATS := {0: [Image.FORMAT_ETC, 8], 1: [Image.FORMAT_ETC2_RGB8, 8], 3: [Image.FORMAT_ETC2_RGBA8, 16]}
+const PVR_FORMATS := {6: [Image.FORMAT_ETC, 8], 7: [Image.FORMAT_DXT1, 8], 11: [Image.FORMAT_DXT5, 16]}
+
+
+func container_image(data: PackedByteArray) -> Image:
+	var layout = _container_layout(data)
+	if layout == null:
+		return null
+	var bw: int = layout["bw"]
+	var bh: int = layout["bh"]
+	var ew: int = layout["ew"]
+	var eh: int = layout["eh"]
+	var need: int = ceili(ew / float(bw)) * ceili(eh / float(bh)) * layout["bytes"]
+	if ew <= 0 or eh <= 0 or ew > 16384 or eh > 16384 or data.size() < layout["at"] + need:
+		return null
+	var image := Image.create_from_data(ew, eh, false, layout["format"], data.slice(layout["at"], layout["at"] + need))
+	if image == null or image.is_empty():
+		return null
+	if image.is_compressed() and image.decompress() != OK:
+		return null
+	if ew != layout["ow"] or eh != layout["oh"]:
+		image = image.get_region(Rect2i(0, 0, layout["ow"], layout["oh"]))
+	return image
+
+
+# [format, block width, block height, bytes per block, data start, extended w, h, real w, h], or null.
+func _container_layout(data: PackedByteArray):
+	if data.size() >= 16 and data.slice(0, 4) == PackedByteArray(ASTC_MAGIC):
+		var bw := data[4]
+		var bh := data[5]
+		var w := data[7] | (data[8] << 8) | (data[9] << 16)
+		var h := data[10] | (data[11] << 8) | (data[12] << 16)
+		var fmt := -1
+		if bw == 4 and bh == 4:
+			fmt = Image.FORMAT_ASTC_4x4
+		elif bw == 8 and bh == 8:
+			fmt = Image.FORMAT_ASTC_8x8
+		else:
+			return null
+		return {"format": fmt, "bw": bw, "bh": bh, "bytes": 16, "at": 16, "ew": w, "eh": h, "ow": w, "oh": h}
+	if data.size() >= 16 and _ascii(data, 0, 4) == "PKM " and (_ascii(data, 4, 2) == "10" or _ascii(data, 4, 2) == "20"):
+		var kind := (data[6] << 8) | data[7]
+		if not PKM_FORMATS.has(kind):
+			return null
+		var ew := (data[8] << 8) | data[9]
+		var eh := (data[10] << 8) | data[11]
+		var ow := (data[12] << 8) | data[13]
+		var oh := (data[14] << 8) | data[15]
+		return {"format": PKM_FORMATS[kind][0], "bw": 4, "bh": 4, "bytes": PKM_FORMATS[kind][1], "at": 16, "ew": ew, "eh": eh, "ow": ow, "oh": oh}
+	if data.size() >= 52 and data.decode_u32(0) == PVR_MAGIC:
+		var pixel := data.decode_u32(8)
+		var height := data.decode_u32(24)
+		var width := data.decode_u32(28)
+		var depth := data.decode_u32(32)
+		var surfaces := data.decode_u32(36)
+		var faces := data.decode_u32(40)
+		var meta := data.decode_u32(48)
+		if not PVR_FORMATS.has(pixel) or depth > 1 or surfaces > 1 or faces > 1 or width <= 0 or height <= 0:
+			return null
+		return {"format": PVR_FORMATS[pixel][0], "bw": 4, "bh": 4, "bytes": PVR_FORMATS[pixel][1], "at": 52 + meta, "ew": width, "eh": height, "ow": width, "oh": height}
+	return null
 
 
 func _stream(data: PackedByteArray, family: String) -> AudioStream:

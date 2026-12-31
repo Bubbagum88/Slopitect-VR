@@ -345,6 +345,24 @@ func _go() -> void:
 	_check("ktx2 BC1 decodes to RGBA", k3 != null and not k3.is_compressed() and k3.get_size() == Vector2i(8, 8) and k3.get_pixel(4, 4).r > 0.9, k3)
 	_check("ktx2 refuses other bytes", ex and ex.call("ktx2_image", "not a texture".to_utf8_buffer()) == null and ex.call("ktx2_image", _ktx2(999, 2, 2, k_red, 0)) == null)
 
+	# ASTC, PKM and PVR containers: each wraps a red 8x8 block set, decoded to red.
+	var red8 := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	red8.fill(Color.RED)
+	var astc_img := red8.duplicate()
+	astc_img.compress(Image.COMPRESS_ASTC, Image.COMPRESS_SOURCE_GENERIC, Image.ASTC_FORMAT_4x4)
+	var etc_img := red8.duplicate()
+	etc_img.compress(Image.COMPRESS_ETC, Image.COMPRESS_SOURCE_GENERIC, Image.ASTC_FORMAT_4x4)
+	var astc_file: PackedByteArray = PackedByteArray([0x13, 0xAB, 0xA1, 0x5C, 4, 4, 1, 8, 0, 0, 8, 0, 0, 0, 0, 0]) + astc_img.get_data()
+	var pkm_file: PackedByteArray = "PKM 10".to_ascii_buffer() + PackedByteArray([0, 0, 0, 8, 0, 8, 0, 8, 0, 8]) + etc_img.get_data()
+	var pvr_head := PackedByteArray(); pvr_head.resize(52)
+	pvr_head.encode_u32(0, 0x03525650); pvr_head.encode_u32(8, 6); pvr_head.encode_u32(24, 8); pvr_head.encode_u32(28, 8)
+	pvr_head.encode_u32(32, 1); pvr_head.encode_u32(36, 1); pvr_head.encode_u32(40, 1); pvr_head.encode_u32(44, 1)
+	var pvr_file: PackedByteArray = pvr_head + etc_img.get_data()
+	for pair in [["astc", astc_file], ["pkm", pkm_file], ["pvr", pvr_file]]:
+		var got: Image = ex.call("container_image", pair[1]) if ex else null
+		_check(pair[0] + " decodes to 8 by 8 red", got != null and got.get_size() == Vector2i(8, 8) and got.get_pixel(4, 4).r > 0.9, got)
+	_check("containers refuse other bytes", ex and ex.call("container_image", "PKM 10 short".to_utf8_buffer()) == null and ex.call("container_image", astc_file.slice(0, 20)) == null)
+
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")
 	var hash_text := '{"frames": {"coin.png": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}, "rotated": false}, "gem.png": {"frame": {"x": 16, "y": 4, "w": 8, "h": 12}, "rotated": true}}, "meta": {}}'
