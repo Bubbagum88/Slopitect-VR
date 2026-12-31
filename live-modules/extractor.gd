@@ -805,6 +805,35 @@ func _ascii(data: PackedByteArray, from: int, count: int) -> String:
 	return data.slice(from, from + count).get_string_from_ascii()
 
 
+# Sprites listed by a TexturePacker JSON atlas (hash or array layout), as
+# [{name, rect: Rect2i, rotated}]; [] when the text isn't one. The rect is the
+# frame in the picture. A rotated frame is stored turned 90 degrees.
+func atlas_sprites(text: String) -> Array:
+	var data = JSON.parse_string(text)
+	if not data is Dictionary or not data.has("frames"):
+		return []
+	var frames = data["frames"]
+	var items := []
+	if frames is Dictionary:
+		for name in frames:
+			items.append([str(name), frames[name]])
+	elif frames is Array:
+		for f in frames:
+			if f is Dictionary:
+				items.append([str(f.get("filename", "")), f])
+	var sprites := []
+	for item in items:
+		var f = item[1]
+		var r = f.get("frame") if f is Dictionary else null
+		if not r is Dictionary or not (r.has("x") and r.has("y") and r.has("w") and r.has("h")):
+			continue
+		var size := Vector2i(int(r["w"]), int(r["h"]))
+		if size.x <= 0 or size.y <= 0:
+			continue
+		sprites.append({"name": item[0], "rect": Rect2i(Vector2i(int(r["x"]), int(r["y"])), size), "rotated": bool(f.get("rotated", false))})
+	return sprites
+
+
 # --- Carving: pictures and sounds hidden inside files it doesn't know -----------------------------
 
 func _carve(state: Dictionary, entry: Dictionary) -> void:

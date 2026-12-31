@@ -291,6 +291,17 @@ func _go() -> void:
 	_check("every command the skill names exists", named.keys().all(func(c): return c in registered), [named.keys(), registered])
 	_check("the skill covers every command", registered.all(func(c): return named.has(c)), registered)
 
+	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
+	var atlas = ctx["modules"].module("extractor")
+	var hash_text := '{"frames": {"coin.png": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}, "rotated": false}, "gem.png": {"frame": {"x": 16, "y": 4, "w": 8, "h": 12}, "rotated": true}}, "meta": {}}'
+	var hash_sprites: Array = atlas.call("atlas_sprites", hash_text) if atlas else []
+	_check("atlas hash layout", hash_sprites.size() == 2 and hash_sprites[0]["name"] == "coin.png" and hash_sprites[0]["rect"] == Rect2i(0, 0, 16, 16), hash_sprites)
+	_check("atlas rotated flag", hash_sprites.size() == 2 and hash_sprites[1]["rotated"] == true and hash_sprites[1]["rect"] == Rect2i(16, 4, 8, 12), hash_sprites)
+	var array_text := '{"frames": [{"filename": "a.png", "frame": {"x": 2, "y": 3, "w": 4, "h": 5}}, {"filename": "empty.png", "frame": {"x": 0, "y": 0, "w": 0, "h": 5}}]}'
+	var array_sprites: Array = atlas.call("atlas_sprites", array_text) if atlas else []
+	_check("atlas array layout, empty frame skipped", array_sprites.size() == 1 and array_sprites[0]["rect"] == Rect2i(2, 3, 4, 5), array_sprites)
+	_check("atlas rejects non-atlas text", (atlas.call("atlas_sprites", '{"name": "x"}') as Array).is_empty() and (atlas.call("atlas_sprites", "not json {") as Array).is_empty() and (atlas.call("atlas_sprites", "[1, 2]") as Array).is_empty() if atlas else false)
+
 	# Unload leaves nothing behind.
 	r = await _r({"cmd": "code_unload", "name": "extractor"})
 	await _frames(5)
