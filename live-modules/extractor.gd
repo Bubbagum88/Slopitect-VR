@@ -79,6 +79,7 @@ var _status := ""
 var _kind := ""  # the kind the Files tab shows ("" all)
 var _page := {"Sources": 0, "Files": 0}
 var _picked := -1  # the entry picked in the Files tab
+var _cut := {}  # the picked picture's atlas beside it: {"atlas": index, "sprites": [...]}, or {}
 var _task := -1  # the worker's task id, -1 when idle
 var _cancel := false
 var _job := ""  # what the worker does
@@ -340,6 +341,7 @@ func _do(request: Dictionary) -> Dictionary:
 			if typeof(index) not in [TYPE_INT, TYPE_FLOAT] or index < 0 or index >= _entries.size():
 				return {"ok": false, "error": "\"index\" must be an entry's index (extract_list shows them)"}
 			_picked = int(index)
+			_cut = _find_atlas(_picked)
 			var e: Dictionary = _entries[_picked]
 			_say("%s  (%s, %s)" % [e["n"].right(60), e["kind"], String.humanize_size(maxi(e["size"], 0))])
 			if e["kind"] == "sound":
@@ -356,10 +358,12 @@ func _do(request: Dictionary) -> Dictionary:
 			if not reply.get("ok", false):
 				_say(reply.get("error", ""))
 			return reply
+		"cut":
+			return _cut_sprites()
 		"stop":
 			_cancel = true
 			return {"ok": true}
-	return {"ok": false, "error": "\"act\" must be toggle, show, hide, open, page, kind, pick, play, texture, place, extract or stop"}
+	return {"ok": false, "error": "\"act\" must be toggle, show, hide, open, page, kind, pick, play, texture, place, cut, extract or stop"}
 
 
 func _play() -> Dictionary:
@@ -375,6 +379,67 @@ func _play() -> Dictionary:
 		return {"ok": false, "error": "%s isn't a sound Godot can play" % _entries[_picked]["n"]}
 	var id: int = audio.play(stream, {"bus": "effects"})
 	return {"ok": id != -1, "id": id}
+
+
+# The atlas beside a picked picture (same folder and name, .json, TexturePacker
+# layout) as {"atlas": index, "sprites": [...]}, or {} when there's none.
+func _find_atlas(index: int) -> Dictionary:
+	var pic: Dictionary = _entries[index]
+	if pic["kind"] != "image":
+		return {}
+	var folder: String = pic["n"].get_base_dir()
+	var stem: String = pic["n"].get_file().get_basename()
+	for i in _entries.size():
+		var e: Dictionary = _entries[i]
+		if e["ext"] != "json" or e["n"].get_base_dir() != folder or e["n"].get_file().get_basename() != stem:
+			continue
+		var sprites := atlas_sprites(bytes(e).get_string_from_utf8())
+		if not sprites.is_empty():
+			return {"atlas": i, "sprites": sprites}
+	return {}
+
+
+# Cuts the picked picture into its atlas's sprites under extract/out/SOURCE/NAME_sprites/.
+func _cut_sprites() -> Dictionary:
+	if _cut.is_empty() or _picked < 0 or _picked >= _entries.size():
+		return {"ok": false, "error": "pick a picture that has its atlas (a .json of the same name) beside it first"}
+	var pic: Dictionary = _entries[_picked]
+	var folder := _out_folder() + "/" + _safe_path(pic["n"].get_basename() + "_sprites", "")
+	var pending := SlopitectPending.new()
+	var problem := _start("cut", _cut_job.bind(bytes(pic), pic["ext"], _cut["sprites"], folder))
+	if not problem.is_empty():
+		return {"ok": false, "error": problem}
+	_job_pending = pending
+	return {"ok": true, "wait": pending}
+
+
+# Runs on the worker thread: decodes the picture once, crops each sprite and
+# turns rotated ones back upright (TexturePacker turns them 90 degrees clockwise).
+func _cut_job(data: PackedByteArray, family: String, sprites: Array, folder: String) -> Dictionary:
+	var image := _image(data, family)
+	if image == null:
+		return {"count": 0, "failed": sprites.size(), "folder": folder, "problems": PackedStringArray(["couldn't read the picture"])}
+	DirAccess.make_dir_recursive_absolute(folder)
+	var count := 0
+	var failed := 0
+	var problems := PackedStringArray()
+	for s in sprites:
+		if _cancel:
+			problems.append("stopped")
+			break
+		var r: Rect2i = s["rect"]
+		if r.position.x < 0 or r.position.y < 0 or r.end.x > image.get_width() or r.end.y > image.get_height():
+			failed += 1
+			problems.append("%s is outside the picture" % s["name"])
+			continue
+		var part := image.get_region(r)
+		if s["rotated"]:
+			part.rotate_90(COUNTERCLOCKWISE)
+		if part.save_png(folder + "/" + _safe_segment(s["name"].get_basename()) + ".png") == OK:
+			count += 1
+		else:
+			failed += 1
+	return {"count": count, "failed": failed, "folder": folder, "problems": problems}
 
 
 # The picked picture, as a PNG under downloads/extracted/, on the shape
@@ -506,6 +571,7 @@ func _job_finished(serial: int, result: Dictionary) -> void:
 			_open_problems = result["problems"]
 			_picked = -1
 			_page["Files"] = 0
+			_cut = {}
 			_say("%s: %d files%s" % [_source, _entries.size(), " (stopped early)" if _cancel else ""])
 			reply = {"ok": true, "source": _source, "count": _entries.size(), "kinds": _counts(), "problems": _open_problems.slice(0, 20)}
 			opened.emit(_source, _entries.size())
@@ -517,6 +583,9 @@ func _job_finished(serial: int, result: Dictionary) -> void:
 				var file := _place_after
 				_place_after = ""
 				reply = _place_now(file)
+		"cut":
+			_say("Cut %d sprites to %s%s" % [result["count"], result["folder"].get_file(), ", %d failed" % result["failed"] if result["failed"] else ""])
+			reply = {"ok": true, "count": result["count"], "failed": result["failed"], "folder": result["folder"], "problems": result["problems"].slice(0, 20)}
 		"thumbs":
 			var ui := _ui()
 			for path in result["failed"]:
@@ -1293,6 +1362,8 @@ func _files_elements(width: float) -> Array:
 			"model":
 				if _entries[_picked]["ext"] in ["glb", "gltf", "fbx"]:
 					actions.append({"type": "button", "id": "f_place", "label": "Place", "size": NAV_BUTTON, "action": {"cmd": "extract_do", "act": "place"}})
+	if not _cut.is_empty():
+		actions.append({"type": "button", "id": "f_cut", "label": "Cut sprites", "size": [0.14, 0.05], "action": {"cmd": "extract_do", "act": "cut"}})
 	if _task != -1:
 		actions.append({"type": "button", "id": "f_stop", "label": "Stop", "size": NAV_BUTTON, "color": "danger", "action": {"cmd": "extract_do", "act": "stop"}})
 	var out := [{"type": "row", "id": "f_top", "page": "Files", "children": top}]

@@ -291,6 +291,30 @@ func _go() -> void:
 	_check("every command the skill names exists", named.keys().all(func(c): return c in registered), [named.keys(), registered])
 	_check("the skill covers every command", registered.all(func(c): return named.has(c)), registered)
 
+	# Cut sprites: a picture and its atlas in a folder source, cut into sprites.
+	var pack := "%s/extract/in/atlas_pack" % _home
+	DirAccess.make_dir_recursive_absolute(pack)
+	var sheet := Image.create(16, 8, false, Image.FORMAT_RGBA8)
+	sheet.fill_rect(Rect2i(0, 0, 8, 8), Color.RED)
+	sheet.fill_rect(Rect2i(8, 0, 4, 8), Color.BLUE)
+	sheet.save_png(pack + "/sheet.png")
+	_write(pack + "/sheet.json", '{"frames": {"left.png": {"frame": {"x": 0, "y": 0, "w": 8, "h": 8}, "rotated": false}, "right.png": {"frame": {"x": 8, "y": 0, "w": 4, "h": 8}, "rotated": true}}}'.to_utf8_buffer())
+	r = await _r({"cmd": "extract_do", "act": "open", "source": "atlas_pack"})
+	for i in 120:
+		if ex._job == "" and ex.entries().size() > 0: break
+		await _frames(2)
+	r = await _r({"cmd": "extract_do", "act": "pick", "index": ex.entries().find(_entry("sheet.png"))})
+	_check("a picture with its atlas gets its sprites", ex._cut.get("sprites", []).size() == 2, ex._cut)
+	var cut_panel: Dictionary = (await _r({"cmd": "ui_get", "id_panel": "extractor"})).get("panel", {})
+	_check("Cut sprites button is in the window", JSON.stringify(cut_panel).contains("f_cut"))
+	r = await _r({"cmd": "extract_do", "act": "cut"})
+	_check("cut writes the sprites", r.get("ok", false) and r.get("count") == 2 and r.get("failed") == 0, r)
+	var out_dir := "%s/extract/out/atlas_pack/sheet_sprites" % _home
+	var left := Image.new()
+	var right := Image.new()
+	_check("plain sprite is 8 by 8", left.load(out_dir + "/left.png") == OK and left.get_size() == Vector2i(8, 8), out_dir)
+	_check("rotated sprite is turned upright, 8 by 4", right.load(out_dir + "/right.png") == OK and right.get_size() == Vector2i(8, 4), out_dir)
+
 	# TexturePacker atlases: hash and array layouts, rotated frames, bad input.
 	var atlas = ctx["modules"].module("extractor")
 	var hash_text := '{"frames": {"coin.png": {"frame": {"x": 0, "y": 0, "w": 16, "h": 16}, "rotated": false}, "gem.png": {"frame": {"x": 16, "y": 4, "w": 8, "h": 12}, "rotated": true}}, "meta": {}}'
