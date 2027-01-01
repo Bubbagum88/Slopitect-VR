@@ -672,6 +672,10 @@ func _open_archive(state: Dictionary, entry: Dictionary, depth: int) -> void:
 			_list_unity(state, real, prefix, depth)
 		"7z":
 			_list_7z(state, real, prefix, depth)
+		"pak":
+			_list_pak(state, real, prefix, depth)
+		"fsb":
+			_list_fsb(state, real, prefix, depth)
 		"gz":
 			var packed := FileAccess.get_file_as_bytes(real)
 			var unpacked := packed.decompress_dynamic(MAX_GZIP_BYTES, FileAccess.COMPRESSION_GZIP)
@@ -1703,6 +1707,322 @@ func aiff_stream(data: PackedByteArray) -> AudioStreamWAV:
 	return stream
 
 
+# --- Unreal .pak (versions 3 to 9) and Quake PAK -------------------------------------------------
+# Unreal: the footer sits at the end (magic E1 12 6F 5A), the index lists each
+# entry's name and header, and each entry has its own header before its data.
+# Uncompressed and zlib entries are read; encrypted indexes, versions 1-2 and 10+
+# (path-hash index) are reported, not read. Layout from the public format notes
+# (AstroTechies/unrealmodding, MIT), written here.
+# Quake: "PACK", a directory of 64-byte records (name, offset, size).
+
+const UNREAL_PAK_MAGIC := [0xE1, 0x12, 0x6F, 0x5A]
+const PAK_MAX_ENTRY := 256 * 1024 * 1024
+
+
+func _list_pak(state: Dictionary, path: String, prefix: String, depth: int) -> void:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return
+	var total := file.get_length()
+	if total >= 12 and file.get_buffer(4) == PackedByteArray([0x50, 0x41, 0x43, 0x4B]):
+		_list_quake_pak(state, file, prefix, depth)
+		return
+	var magic_off := 0
+	for off in [0x2C, 0xAC, 0xCC, 0xCD]:
+		if total < off:
+			continue
+		file.seek(total - off)
+		if file.get_buffer(4) == PackedByteArray(UNREAL_PAK_MAGIC):
+			magic_off = off
+	if magic_off == 0:
+		state["problems"].append("%s isn't a pak this can read" % prefix.trim_suffix("!/"))
+		return
+	file.seek(total - magic_off + 4)
+	var version := file.get_32()
+	var index_off := file.get_64()
+	var index_size := file.get_64()
+	file.seek(file.get_position() + 20)  # index hash
+	if version == 9:
+		file.seek(file.get_position() + 1)  # frozen index flag
+	var names := []
+	if version >= 8:
+		for k in 5:
+			var raw := file.get_buffer(32)
+			names.append(raw.slice(0, raw.find(0)).get_string_from_ascii() if raw.find(0) >= 0 else raw.get_string_from_ascii())
+	if version < 3 or version > 9:
+		state["problems"].append("%s is pak version %d, not read yet" % [prefix.trim_suffix("!/"), version])
+		return
+	if version >= 4:
+		file.seek(total - magic_off - 1)
+		if file.get_8() != 0:
+			state["problems"].append("%s has an encrypted index, not read" % prefix.trim_suffix("!/"))
+			return
+	if index_off <= 0 or index_off + index_size > total:
+		state["problems"].append("%s has an index this can't read" % prefix.trim_suffix("!/"))
+		return
+	file.seek(index_off)
+	_pak_fstring(file)  # mount point
+	var count := file.get_32()
+	for i in count:
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			break
+		var name := _pak_fstring(file)
+		var h := _pak_header(file, version, names)
+		if h.is_empty():
+			state["problems"].append("%s has an entry header this can't read" % prefix.trim_suffix("!/"))
+			break
+		name = name.trim_prefix("/")
+		var next := file.get_position()  # reading an entry's data moves the cursor; the index walk resumes here
+		_add_pak_entry(state, file, path, prefix, name, h, depth)
+		file.seek(next)
+
+
+# An FString: a 32-bit count, then ASCII (positive, with the NUL) or UTF-16 (negative).
+func _pak_fstring(file: FileAccess) -> String:
+	var n := file.get_32()
+	if n >= 0x80000000:
+		n = n - 0x100000000
+	if n == 0:
+		return ""
+	if n > 0 and n <= 65536:
+		var raw := file.get_buffer(n)
+		return raw.slice(0, raw.find(0) if raw.find(0) >= 0 else raw.size()).get_string_from_utf8()
+	if n < 0 and -n <= 65536:
+		var raw16 := file.get_buffer(-n * 2)
+		return raw16.slice(0, raw16.size() - 2).get_string_from_utf16()
+	return ""
+
+
+# One entry's header (the same in the index and before the data): offset, sizes,
+# method, the hash, and for versions 3+ the compression blocks. Returns {} when broken.
+func _pak_header(file: FileAccess, version: int, names: Array) -> Dictionary:
+	var hdr_at := file.get_position()
+	var h := {"offset": file.get_64(), "comp": file.get_64(), "size": file.get_64(), "blocks": [], "block_size": 0}
+	var method_num := file.get_32()
+	file.seek(file.get_position() + 20)
+	h["method"] = _pak_method(method_num, version, names)
+	if h["method"] == "unknown":
+		return {}
+	if version >= 3 and h["method"] != "":
+		var count := file.get_32()
+		if count > 1000000:
+			return {}
+		for i in count:
+			var start := file.get_64()
+			var end := file.get_64()
+			if version < 5:
+				start -= h["offset"]
+			h["blocks"].append([start, end])
+	if version >= 3:
+		file.seek(file.get_position() + 1)  # encrypted flag
+		h["block_size"] = file.get_32()
+	h["hdr_len"] = file.get_position() - hdr_at  # the same header sits in front of the entry's data
+	return h
+
+
+func _pak_method(num: int, version: int, names: Array) -> String:
+	if version >= 8:
+		if num == 0:
+			return ""
+		if num <= 5 and names.size() >= num and names[num - 1] == "Zlib":
+			return "Zlib"
+		return "unknown"
+	return "Zlib" if num == 1 or num == 0x10 or num == 0x20 else ""
+
+
+func _add_pak_entry(state: Dictionary, file: FileAccess, path: String, prefix: String, name: String, h: Dictionary, depth: int) -> void:
+	var size: int = h["size"]
+	if size < 0 or size > PAK_MAX_ENTRY:
+		state["problems"].append("%s%s is too big or broken, not read" % [prefix, name])
+		return
+	var data: PackedByteArray
+	var data_at: int = h["offset"] + h["hdr_len"]
+	var entry := {"n": prefix + name, "size": size, "how": "range", "path": path, "inner": "", "off": data_at, "len": size}
+	if h["method"] == "":
+		file.seek(data_at)
+		var head := file.get_buffer(mini(size, 512))
+		var sniffed := _sniff(head, name.get_extension().to_lower())
+		entry["kind"] = sniffed[0]
+		entry["ext"] = sniffed[1]
+	else:
+		data = _pak_unpack(file, h, size)
+		if data.size() != size:
+			state["problems"].append("%s%s didn't unpack" % [prefix, name])
+			return
+		var sniffed2 := _sniff(data.slice(0, 512), name.get_extension().to_lower())
+		entry["kind"] = sniffed2[0]
+		entry["ext"] = sniffed2[1]
+		entry["how"] = "file"
+		entry["path"] = _tmp_file(state, data)
+		entry["off"] = 0
+		entry["len"] = size
+	_add_entry(state, entry, depth)
+
+
+# A compressed entry's bytes: its zlib blocks, joined, in the order they sit after the header.
+func _pak_unpack(file: FileAccess, h: Dictionary, size: int) -> PackedByteArray:
+	var out := PackedByteArray()
+	for b in h["blocks"]:
+		file.seek(h["offset"] + b[0])  # block starts are relative to the entry's header (version 5+)
+		var raw := file.get_buffer(b[1] - b[0])
+		var want := mini(h["block_size"], size - out.size())
+		if want <= 0:
+			break
+		out.append_array(zlib_inflate(raw, want))
+	return out.slice(0, size)
+
+
+# zlib data (2-byte header, Adler-32 at the end) inflated to n bytes; empty when broken.
+func zlib_inflate(raw: PackedByteArray, n: int) -> PackedByteArray:
+	if raw.size() < 6 or n <= 0:
+		return PackedByteArray()
+	return raw.decompress(n, FileAccess.COMPRESSION_DEFLATE)  # Godot's DEFLATE is the zlib format, header included
+
+
+# Quake's PAK: 12-byte header (PACK, directory offset and length), then 64-byte
+# records: a 56-byte name, the offset and the size. Stored, not compressed.
+func _list_quake_pak(state: Dictionary, file: FileAccess, prefix: String, depth: int) -> void:
+	file.seek(4)
+	var dir_off := file.get_32()
+	var dir_len := file.get_32()
+	var count := dir_len / 64
+	if dir_off + dir_len > file.get_length():
+		state["problems"].append("%s has a directory this can't read" % prefix.trim_suffix("!/"))
+		return
+	var path := file.get_path()
+	for i in count:
+		if _cancel or state["entries"].size() >= MAX_ENTRIES:
+			break
+		file.seek(dir_off + i * 64)
+		var raw := file.get_buffer(56)
+		var name := raw.slice(0, raw.find(0) if raw.find(0) >= 0 else 56).get_string_from_utf8()
+		var off := file.get_32()
+		var size := file.get_32()
+		if off + size > file.get_length():
+			state["problems"].append("%s%s is out of range" % [prefix, name])
+			continue
+		file.seek(off)
+		var head := file.get_buffer(mini(size, 512))
+		var sniffed := _sniff(head, name.get_extension().to_lower())
+		_add_entry(state, {"n": prefix + name, "size": size, "kind": sniffed[0], "ext": sniffed[1], "how": "range", "path": path, "inner": "", "off": off, "len": size}, depth)
+
+
+# --- FMOD sound banks (FSB5) ----------------------------------------------------------------
+# A header (60 bytes, version 1; 64 for version 0), a table of samples (frequency, channels,
+# data offset, sample count and optional chunks), an optional name table, then the audio.
+# Uncompressed PCM (8, 16, 24, 32 bit and float) is written out as WAV. Vorbis, XMA, ATRAC9,
+# MPEG and the other codecs are reported, not converted. Layout from the public format notes.
+const FSB_RATES := [0, 8000, 11000, 11025, 16000, 22050, 24000, 32000, 44100, 48000]
+const FSB_CODECS := ["none", "PCM8", "PCM16", "PCM24", "PCM32", "PCMFLOAT", "GCADPCM", "IMAADPCM", "VAG", "HEVAG", "XMA", "MPEG", "CELT", "AT9", "XWMA", "VORBIS"]
+
+
+func _list_fsb(state: Dictionary, path: String, prefix: String, depth: int) -> void:
+	var label := prefix.trim_suffix("!/")
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return
+	var total := file.get_length()
+	if total < 60:
+		state["problems"].append("%s is too short to be an FSB" % label)
+		return
+	file.seek(4)
+	var version := file.get_32()
+	if version > 1:
+		state["problems"].append("%s is FSB version %d, not read" % [label, version])
+		return
+	var header_size := 60 if version == 1 else 64
+	var count := file.get_32()
+	var sh_size := file.get_32()
+	var nt_size := file.get_32()
+	var data_size := file.get_32()
+	var mode := file.get_32()
+	var data_base := header_size + sh_size + nt_size
+	if count <= 0 or data_base + data_size > total or sh_size < count * 8:
+		state["problems"].append("%s has a header this can't read" % label)
+		return
+	if mode < 1 or mode > 5:
+		var what: String = FSB_CODECS[mode] if mode < FSB_CODECS.size() else "codec %d" % mode
+		state["problems"].append("%s is %s, not read (only PCM is converted)" % [label, what])
+		return
+	var bytes_per: int = [1, 2, 3, 4, 4][mode - 1]
+	file.seek(header_size)
+	var hdr := file.get_buffer(sh_size)
+	var names := _fsb_names(file, header_size + sh_size, nt_size, count)
+	var p := 0
+	for i in mini(count, MAX_ENTRIES):
+		if p + 8 > hdr.size():
+			break
+		var bits := hdr.decode_u64(p)
+		p += 8
+		var rate: int = FSB_RATES[(bits >> 1) & 0xF] if ((bits >> 1) & 0xF) < FSB_RATES.size() else 0
+		var channels := 2 if (bits >> 5) & 1 else 1
+		var at := (bits >> 6) & 0xFFFFFFF  # data offset, in 16-byte units from the audio start
+		var frames := (bits >> 34) & 0x3FFFFFFF
+		var more := bits & 1
+		while more == 1 and p + 4 <= hdr.size():
+			var cw := hdr.decode_u32(p)
+			p += 4
+			var ctype := (cw >> 25) & 0x7F
+			var csize := (cw >> 1) & 0xFFFFFF
+			if ctype == 1 and csize >= 1 and p < hdr.size():
+				channels = hdr[p]
+			elif ctype == 2 and csize >= 4 and p + 4 <= hdr.size():
+				rate = hdr.decode_u32(p)
+			p += csize
+			more = cw & 1
+		var name: String = names[i] if i < names.size() and names[i] != "" else "sample_%04d" % i
+		var start := at * 16
+		var size := frames * channels * bytes_per
+		if start + size > data_size or frames <= 0:
+			state["problems"].append("%s%s is out of range, not read" % [label + "!/", name])
+			continue
+		file.seek(data_base + start)
+		var pcm := file.get_buffer(size)
+		if mode == 1:
+			for k in pcm.size():  # FMOD stores 8-bit samples signed; WAV wants unsigned
+				pcm[k] = pcm[k] ^ 0x80
+		var wav := _fsb_wav(pcm, channels, maxi(rate, 1), bytes_per * 8, mode == 5)
+		var tmp := _tmp_file(state, wav)
+		_add_entry(state, {"n": prefix + name + ".wav", "size": wav.size(), "kind": "sound", "ext": "wav", "how": "file", "path": tmp, "inner": "", "off": 0, "len": wav.size()}, depth)
+
+
+func _fsb_names(file: FileAccess, at: int, size: int, count: int) -> Array:
+	var out := []
+	if size <= 0:
+		return out
+	file.seek(at)
+	var table := file.get_buffer(size)
+	for i in mini(count, size / 4):
+		var off := table.decode_u32(i * 4)
+		if off >= size:
+			out.append("")
+			continue
+		var end := table.find(0, off)
+		out.append(table.slice(off, end if end >= 0 else size).get_string_from_utf8())
+	return out
+
+
+func _fsb_wav(pcm: PackedByteArray, channels: int, rate: int, bits: int, float_fmt: bool) -> PackedByteArray:
+	var block := channels * bits / 8
+	var head := PackedByteArray()
+	head.resize(44)
+	head.encode_u8(0, 0x52); head.encode_u8(1, 0x49); head.encode_u8(2, 0x46); head.encode_u8(3, 0x46)  # RIFF
+	head.encode_u32(4, 36 + pcm.size())
+	var tag := "WAVEfmt ".to_ascii_buffer()
+	for k in 8: head[8 + k] = tag[k]
+	head.encode_u32(16, 16)
+	head.encode_u16(20, 3 if float_fmt else 1)
+	head.encode_u16(22, channels)
+	head.encode_u32(24, rate)
+	head.encode_u32(28, rate * block)
+	head.encode_u16(32, block)
+	head.encode_u16(34, bits)
+	head.encode_u8(36, 0x64); head.encode_u8(37, 0x61); head.encode_u8(38, 0x74); head.encode_u8(39, 0x61)  # data
+	head.encode_u32(40, pcm.size())
+	head.append_array(pcm)
+	return head
+
+
 # A Godot .pck pack (format 2, the layout Godot 4 writes): a header with the
 # base of its file data and its directory, then each file's path, offset
 # (from the base), size and flags. Encrypted files are listed but not read.
@@ -1878,6 +2198,10 @@ func _sniff(head: PackedByteArray, ext: String) -> Array:
 		return ["archive", "pck"]
 	if n >= 6 and head.slice(0, 6) == PackedByteArray([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]):
 		return ["archive", "7z"]
+	if ext == "pak" or (n >= 4 and _ascii(head, 0, 4) == "PACK"):
+		return ["archive", "pak"]
+	if n >= 4 and _ascii(head, 0, 4) == "FSB5":
+		return ["archive", "fsb"]
 	if n >= 128 and head[0] == 0x0A and head[2] == 1 and head[1] in [0, 2, 3, 4, 5]:
 		return ["image", "pcx"]
 	if n >= 12 and _ascii(head, 0, 4) == "FORM":

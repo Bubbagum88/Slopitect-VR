@@ -500,6 +500,53 @@ func _go() -> void:
 	var aiff_stream_out = ex.call("aiff_stream", aiff) if ex else null
 	_check("AIFF decodes to 16-bit PCM at its rate", aiff_stream_out != null and aiff_stream_out.mix_rate == 44100 and not aiff_stream_out.stereo and aiff_stream_out.data.decode_s16(0) == 1000 and aiff_stream_out.data.decode_s16(2) == -1000 and aiff_stream_out.data.decode_s16(6) == 32767, aiff_stream_out)
 
+	# Unreal .pak (version 8): a plain entry and a zlib entry, from a fixture; and a Quake PAK.
+	var upak := "000000000000000010000000000000001000000000000000000000000000000000000000000000000000000000000000000000000068656c6c6f2070616b20776f726c640a450000000000000017000000000000002c0100000000000001000000000000000000000000000000000000000000000001000000490000000000000060000000000000000000000100789cabcac94c522849ad2851a81a65116001009a336f55050000006d6e742f00020000000e000000436f6e74656e742f612e7478740000000000000000001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000e000000436f6e74656e742f622e74787400450000000000000017000000000000002c0100000000000001000000000000000000000000000000000000000000000001000000490000000000000060000000000000000000000100e1126f5a08000000a500000000000000af0000000000000000000000000000000000000000000000000000005a6c6962000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000".hex_decode()
+	_write(_home + "/extract/in/game.pak", upak)
+	r = await _r({"cmd": "extract_do", "act": "open", "source": "game.pak"})
+	for i in 120:
+		if ex._job == "" and ex.entries().size() > 0: break
+		await _frames(2)
+	var pk_a := _entry("a.txt")
+	var pk_b := _entry("b.txt")
+	_check("Unreal pak: plain entry reads back", not pk_a.is_empty() and ex.bytes(pk_a) == "hello pak world\n".to_utf8_buffer(), ex._open_problems)
+	_check("Unreal pak: zlib entry reads back", not pk_b.is_empty() and ex.bytes(pk_b) == ("zlib text ".repeat(30)).to_utf8_buffer(), ex._open_problems)
+	var qpak := PackedByteArray()
+	qpak.append_array("PACK".to_ascii_buffer())
+	var qhead := PackedByteArray(); qhead.resize(8); qhead.encode_u32(0, 15); qhead.encode_u32(4, 64)
+	qpak.append_array(qhead)
+	qpak.append_array("abc".to_ascii_buffer())
+	var qrec := PackedByteArray(); qrec.resize(64)
+	var qname := "maps/x.txt".to_ascii_buffer()
+	for k in qname.size(): qrec[k] = qname[k]
+	qrec.encode_u32(56, 12); qrec.encode_u32(60, 3)
+	qpak.append_array(qrec)
+	_write(_home + "/extract/in/quake.pak", qpak)
+	r = await _r({"cmd": "extract_do", "act": "open", "source": "quake.pak"})
+	for i in 120:
+		if ex._job == "" and ex.entries().size() > 0: break
+		await _frames(2)
+	var qx := _entry("maps/x.txt")
+	_check("Quake PAK entry reads back", not qx.is_empty() and ex.bytes(qx) == "abc".to_ascii_buffer(), ex._open_problems)
+
+	# FMOD bank (FSB5): two PCM16 samples with names become WAV; a Vorbis bank is reported.
+	_write(_home + "/extract/in/drums.fsb", "46534235010000000200000010000000130000003401000002000000000000000000000000000000000000000000000000000000000000000000000010000000900100004a030000c8000000080000000d0000006b69636b00736e61726500000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c70000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263".hex_decode())
+	r = await _r({"cmd": "extract_do", "act": "open", "source": "drums.fsb"})
+	for i in 120:
+		if ex._job == "" and ex.entries().size() > 0: break
+		await _frames(2)
+	var kick := _entry("kick.wav")
+	var snare := _entry("snare.wav")
+	var kick_bytes: PackedByteArray = ex.bytes(kick) if not kick.is_empty() else PackedByteArray()
+	_check("FSB: named PCM16 sample becomes a WAV", kick_bytes.size() == 244 and kick_bytes.slice(0, 4).get_string_from_ascii() == "RIFF" and kick_bytes.slice(44) == PackedByteArray(range(200)), str(kick_bytes.size()))
+	_check("FSB: second sample is found by name too", not snare.is_empty() and ex.bytes(snare).size() == 144, ex._open_problems)
+	_write(_home + "/extract/in/voice.fsb", "4653423501000000010000000800000000000000040000000f0000000000000000000000000000000000000000000000000000000000000000000000100000002800000001020304".hex_decode())
+	r = await _r({"cmd": "extract_do", "act": "open", "source": "voice.fsb"})
+	for i in 120:
+		if ex._job == "" and ex.entries().size() > 0: break
+		await _frames(2)
+	_check("FSB: Vorbis bank is reported, not converted", ex._open_problems.size() > 0 and str(ex._open_problems).contains("VORBIS"), str(ex._open_problems))
+
 	# 7z: LZMA1 and LZMA2 streams, and a 7z archive with two files.
 	var sevz_data := "abcabcabc".repeat(30).to_utf8_buffer()
 	var lz1 := "5d0000800000309888ad3cc87d1efffffdac1000".hex_decode()
